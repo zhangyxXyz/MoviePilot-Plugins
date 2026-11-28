@@ -121,8 +121,8 @@ def test_v3_index_has_matching_dedicated_plugins() -> None:
             assert old_metadata.get("v3") is False
 
 
-def test_v3_versions_use_next_major_and_descending_history() -> None:
-    """迁移插件进入 V3 时必须跃迁主版本，所有历史均按语义版本降序。"""
+def test_v3_versions_use_newer_major_and_descending_history() -> None:
+    """V3 主版本须高于旧代，所有历史均按语义版本降序。"""
     package = _load_json(PACKAGE_PATH)
     package_v2 = _load_json(REPO_ROOT / "package.v2.json")
     package_v1 = _load_json(REPO_ROOT / "package.json")
@@ -130,7 +130,7 @@ def test_v3_versions_use_next_major_and_descending_history() -> None:
         old_metadata = _legacy_metadata(plugin_id, package_v2, package_v1)
         if old_metadata is not None:
             old_major = _semantic_version(old_metadata["version"])[0]
-            assert _semantic_version(metadata["version"])[0] == old_major + 1
+            assert _semantic_version(metadata["version"])[0] > old_major
 
         history_versions = list(metadata["history"])
         assert _normalized_version(history_versions[0]) == _normalized_version(metadata["version"])

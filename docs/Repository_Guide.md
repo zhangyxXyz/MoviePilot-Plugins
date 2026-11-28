@@ -278,10 +278,11 @@ yarn dev
 
 本仓库的自动发布逻辑位于 `.github/workflows/release.yml`，当前规则如下：
 
-- 任一 `package*.json` 发生变更时，工作流会触发
+- 推送到 `main` 且任一 `package*.json` 有变更时触发自动发布，也可手动触发工作流
 - 只有索引条目中声明了 `"release": true` 的插件会参与自动打包
 - 工作流会按索引文件严格映射到 `plugins/`、`plugins.v2/` 或 `plugins.v3/` 查找目录
 - 自动发布分别读取 `package.json`、`package.v2.json` 和 `package.v3.json`；`v3` 兼容标记只影响插件在 V3 中的可用性，不改变历史版本的发布规则
+- 同名 V3 实现的主版本须高于旧代索引中的主版本，后续 V3 发布可继续提升主版本
 - Release Tag 格式为 `插件ID_v插件版本号`
 - 压缩包文件名格式为 `插件目录小写_v插件版本号.zip`
 - 若插件目录自上一个 Tag 以来没有变化，则会跳过打包

@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / ".github/scripts/check_plugin_versions.py"
@@ -182,6 +184,26 @@ def test_checker_rejects_v3_patch_bump_and_unsorted_history(tmp_path: Path) -> N
     assert result.returncode == 1
     assert "history 未按语义版本降序排列" in result.stdout
     assert "V3 版本应与旧代 2.6.1 保持大版本跃迁" in result.stdout
+
+
+@pytest.mark.parametrize("v3_version", ["2.0.0", "3.0.1"])
+def test_checker_accepts_newer_v3_major(tmp_path: Path, v3_version: str) -> None:
+    """V3 主版本高于旧代即可，后续大版本发布无需回退。"""
+    _write_fixture(tmp_path, package_version="1.10.5", source_version="1.10.5")
+    plugin_dir = tmp_path / "plugins.v3/example"
+    plugin_dir.mkdir(parents=True)
+    (tmp_path / "package.v3.json").write_text(
+        json.dumps({"Example": {"version": v3_version, "history": {f"v{v3_version}": "V3"}}}),
+        encoding="utf-8",
+    )
+    (plugin_dir / "__init__.py").write_text(
+        f"class Example:\n    plugin_version = '{v3_version}'\n",
+        encoding="utf-8",
+    )
+
+    result = _run_checker(tmp_path, "package.v3.json")
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_pre_push_propagates_version_gate_failure(tmp_path: Path) -> None:

@@ -1,15 +1,15 @@
 """删除插件仅消费助手标签配置，不维护 H&R 状态。"""
-import sys
+import app.sdk.plugin as plugin_sdk
 from types import SimpleNamespace
 from app.plugins.torrentcleanup.hr_labels import protection_tags
 
 def test_default_labels(monkeypatch):
-    monkeypatch.setitem(sys.modules,'app.sdk.plugins',SimpleNamespace(PluginManager=lambda:SimpleNamespace(get_plugin_config=lambda _:{})))
+    monkeypatch.setattr(plugin_sdk, "PluginManager", lambda:SimpleNamespace(get_plugin_config=lambda _:{}))
     assert protection_tags()=={'H&R','H&R待核验'}
 
 def test_custom_and_renamed_labels_remain_protected_when_helper_off(monkeypatch):
     cfg={'enabled':False,'confirmed_tag':'我的HR','pending_tag':'待确认','tag_aliases':['H&R','H&R待核验']}
-    monkeypatch.setitem(sys.modules,'app.sdk.plugins',SimpleNamespace(PluginManager=lambda:SimpleNamespace(get_plugin_config=lambda _:cfg)))
+    monkeypatch.setattr(plugin_sdk, "PluginManager", lambda:SimpleNamespace(get_plugin_config=lambda _:cfg))
     assert protection_tags()=={'我的HR','待确认','H&R','H&R待核验'}
 
 def test_cleanup_has_no_hr_write_routes_or_events():

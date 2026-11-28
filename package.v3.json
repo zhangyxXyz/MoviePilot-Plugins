@@ -1025,6 +1025,7 @@
     "author": "seiun",
     "author_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins",
     "level": 1,
+    "release": true,
     "v3": true,
     "system_version": ">=3.1.2",
     "history": {
@@ -1041,8 +1042,10 @@
     "version": "2.0.3",
     "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png",
     "level": 1,
+    "release": true,
     "author": "seiun, InfinityPacer",
     "repo_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins",
+    "system_version": ">=3.0.0",
     "history": {
       "v2.0.3": "下载器未就绪或未返回任务列表时保留原记录，下一轮使用当前连接重试。"
     }
