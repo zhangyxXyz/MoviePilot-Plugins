@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
-ROOT = Path('/vol1/1000/Dev/MoviePilot-Plugins')
+ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('brush_dedupe', ROOT/'plugins.v3/brushflow/dedupe.py')
 d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
 

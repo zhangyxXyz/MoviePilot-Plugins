@@ -20,7 +20,7 @@ class HitAndRun(_PluginBase):
     plugin_name = 'H&R助手'
     plugin_desc = '统一识别 H&R，按站点条件解除保护及指定标签，不删除种子。'
     plugin_icon = 'https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png'
-    plugin_version = '2.0.0'
+    plugin_version = '2.0.3'
     plugin_author = 'seiun, InfinityPacer'
     author_url = 'https://github.com/zhangyxXyz/MoviePilot-Plugins'
     plugin_config_prefix = 'hitandrun_'

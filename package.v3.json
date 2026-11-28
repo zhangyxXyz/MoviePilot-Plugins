@@ -147,13 +147,14 @@
     "name": "站点刷流",
     "description": "多站点刷流任务独立调度、托管、统计与运行诊断。",
     "labels": "刷流,仪表板",
-    "version": "6.2.8",
+    "version": "6.2.9",
     "icon": "brush-flow.png",
     "author": "seiun, jxxghp,InfinityPacer,Seed680",
     "level": 2,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v6.2.9": "验证种子下载响应，间接下载失败退避；按实际完成度判断删种，并约束动态清理兜底范围。",
       "v6.2.5": "修复 H&R 目标编辑及未完成文件安全核验，确保 H&R 联动始终经过保护删除路径。",
       "v6.2.4": "迁移自动订阅的卡片拖动和箭头排序，保存顺序，编辑不改变位置。",
       "v6.2.3": "新增可配置的独立 H&R 分享指标及统计口径，明确普通条件与 H&R 条件的与或关系。",
@@ -966,6 +967,7 @@
     "level": 1,
     "system_version": ">=3.1.2",
     "history": {
+      "v0.6.5": "仅为确认执行成功的清理动作发送通知。",
       "v0.6.4": "修复 H&R 目标编辑及未完成文件安全核验，确保 H&R 联动始终经过保护删除路径。",
       "v0.6.3": "迁移自动订阅的卡片拖动和箭头排序，保存顺序，编辑不改变位置。",
       "v0.6.2": "新增可配置的独立 H&R 分享指标及统计口径，明确普通条件与 H&R 条件的与或关系。",
@@ -1008,8 +1010,8 @@
       "v1.10": "支持跳过校验（仅支持 qBittorrent）",
       "v1.9": "优化执行周期输入，需要MoviePilot v2.2.1+",
       "v1.8": "支持qbittorrent 5",
-      "v1.7": "MoviePilot V2 版本自动转移做种插件",
-      "v1.7.1": "修复兼容性问题"
+      "v1.7.1": "修复兼容性问题",
+      "v1.7": "MoviePilot V2 版本自动转移做种插件"
     },
     "author_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins",
     "v3": true,
@@ -1036,10 +1038,13 @@
   "HitAndRun": {
     "name": "H&R助手",
     "description": "统一识别 H&R，按站点条件解除保护及指定标签，不删除种子。",
-    "version": "2.0.0",
+    "version": "2.0.3",
     "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png",
     "level": 1,
     "author": "seiun, InfinityPacer",
-    "repo_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins"
+    "repo_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins",
+    "history": {
+      "v2.0.3": "下载器未就绪或未返回任务列表时保留原记录，下一轮使用当前连接重试。"
+    }
   }
 }

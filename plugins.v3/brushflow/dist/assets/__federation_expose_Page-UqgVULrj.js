@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { B as BrushFlowWorkbench } from './BrushFlowWorkbench-DCWVpH_E.js';
+import { B as BrushFlowWorkbench } from './BrushFlowWorkbench-CL6yFhqh.js';
 
 const {openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 

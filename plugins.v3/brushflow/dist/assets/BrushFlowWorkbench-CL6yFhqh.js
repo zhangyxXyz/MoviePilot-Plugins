@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, c as cloneTask, n as normalizeTask, t as taskStateMeta, g as globalDeleteRules, a as globalDeleteSummary, b as formatDateTime, f as formatBytes, d as formatDuration, e as torrentProgress, h as torrentStateLabel, u as unwrapResponse, i as normalizeSettings, o as orderedIds } from './_plugin-vue_export-helper-FFvuK0G-.js';
+import { _ as _export_sfc, c as cloneTask, n as normalizeTask, t as taskStateMeta, g as globalDeleteRules, a as globalDeleteSummary, b as formatDateTime, f as formatBytes, d as formatDuration, e as torrentProgress, h as torrentStateLabel, u as unwrapResponse, i as normalizeSettings, o as orderedIds } from './_plugin-vue_export-helper-Cc1mE_jf.js';
 
 const {resolveComponent:_resolveComponent$4,openBlock:_openBlock$4,createBlock:_createBlock$3} = await importShared('vue');
 

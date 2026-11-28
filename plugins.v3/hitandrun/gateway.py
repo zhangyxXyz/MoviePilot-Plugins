@@ -78,9 +78,13 @@ class Gateway:
         service = self.service(name)
         qb = service.type == 'qbittorrent'
         client = service.instance.qbc if qb else service.instance.trc
+        if client is None:
+            raise RuntimeError(f"下载器 {name} 尚未建立连接")
         rows = client.torrents_info() if qb else client.get_torrents(arguments=[
             'hashString','name','labels','percentDone','leftUntilDone','secondsSeeding',
             'uploadRatio','uploadedEver','totalSize','addedDate','trackerStats'])
+        if rows is None:
+            raise RuntimeError(f"下载器 {name} 未返回任务列表")
         result = []
         for item in rows:
             h = str(item.get('hash' if qb else 'hashString') or '').lower()

@@ -1,5 +1,8 @@
 import base64
+import copy
+import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -17,6 +20,7 @@ from fastapi import Query
 
 from app import schemas
 from app.api.endpoints.plugin import register_plugin_api
+from app.chain.download import DownloadChain
 from app.chain.torrents import TorrentsChain
 from app.sdk.config import settings
 from app.sdk.media import MediaInfo
@@ -255,7 +259,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.2.8"
+    plugin_version = "6.2.9"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -265,7 +269,7 @@ class BrushFlow(_PluginBase):
     DATA_SCHEMA_VERSION = 2
     MAX_RUN_HISTORY = 50
     GLOBAL_BRUSH_TAG = "刷流"
-    TASK_DATA_NAMES = ("torrents", "archived", "unmanaged", "statistic", "runs")
+    TASK_DATA_NAMES = ("torrents", "archived", "unmanaged", "statistic", "runs", "download_failures")
 
     def init_plugin(self, config: dict = None) -> None:
         """初始化全局开关、任务配置、运行锁和历史数据迁移"""
@@ -782,12 +786,7 @@ class BrushFlow(_PluginBase):
         for torrent_task in torrent_tasks.values():
             if not isinstance(torrent_task, dict) or torrent_task.get("deleted"):
                 continue
-            try:
-                total_size = float(torrent_task.get("size") or 0)
-                downloaded = float(torrent_task.get("downloaded") or 0)
-            except (TypeError, ValueError):
-                total_size = downloaded = 0
-            if total_size > 0 and downloaded >= total_size:
+            if self._torrent_complete(torrent_task) is not False:
                 continue
             expiry = self._promotion_expiry_at(torrent_task.get("freedate"), task.timezone_offset)
             if expiry and expiry > now:
@@ -1829,6 +1828,7 @@ class BrushFlow(_PluginBase):
             torrent_task.update(
                 {
                     "downloaded": torrent_info.get("downloaded"),
+                    "progress": torrent_info.get("progress"),
                     "uploaded": torrent_info.get("uploaded"),
                     "ratio": torrent_info.get("ratio"),
                     "seeding_time": torrent_info.get("seeding_time"),
@@ -1909,13 +1909,17 @@ class BrushFlow(_PluginBase):
             return True, promotion_reason
         if task.seed_time and torrent_info.get("seeding_time", 0) >= float(task.seed_time) * 3600:
             return True, f"做种时间达到 {task.seed_time} 小时"
-        if task.seed_ratio and torrent_info.get("ratio", 0) >= float(task.seed_ratio):
+        if (
+            task.seed_ratio
+            and self._torrent_complete(torrent_info) is True
+            and torrent_info.get("ratio", 0) >= float(task.seed_ratio)
+        ):
             return True, f"分享率达到 {task.seed_ratio}"
         if task.seed_size and torrent_info.get("uploaded", 0) >= float(task.seed_size) * 1024 ** 3:
             return True, f"上传量达到 {task.seed_size} GB"
         if (
             task.download_time
-            and torrent_info.get("downloaded", 0) < torrent_info.get("total_size", 0)
+            and self._torrent_complete(torrent_info) is False
             and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
         ):
             return True, f"下载耗时达到 {task.download_time} 小时"
@@ -1935,7 +1939,7 @@ class BrushFlow(_PluginBase):
         if (
             not task
             or not task.del_no_free
-            or torrent_info.get("downloaded", 0) >= torrent_info.get("total_size", 0)
+            or self._torrent_complete(torrent_info) is not False
         ):
             return False, ""
         expiry = self._promotion_expiry_at(torrent_task.get("freedate"), task.timezone_offset)
@@ -1985,7 +1989,7 @@ class BrushFlow(_PluginBase):
             expired, reason = self.__promotion_expired(torrent_info, torrent_task)
             timed_out = bool(
                 task.download_time
-                and torrent_info.get("downloaded", 0) < torrent_info.get("total_size", 0)
+                and self._torrent_complete(torrent_info) is False
                 and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
             )
             if not expired and not timed_out:
@@ -2085,6 +2089,7 @@ class BrushFlow(_PluginBase):
                 for candidate in candidates
                 if candidate.get("proxy_delete")
                 and candidate.get("completed")
+                and not candidate.get("hit_and_run")
             ),
             key=lambda item: item.get("seeding_time", 0),
             reverse=True,
@@ -2129,11 +2134,11 @@ class BrushFlow(_PluginBase):
                         f"全局动态删种无法获取下载器 [{task.downloader}] 实时状态，本轮已中止"
                     )
                 torrents, error = service.instance.get_torrents()
-                if error:
+                if error or torrents is None:
                     raise RuntimeError(
                         f"全局动态删种获取下载器 [{task.downloader}] 种子失败，本轮已中止"
                     )
-                downloader_cache[task.downloader] = (service, torrents or [])
+                downloader_cache[task.downloader] = (service, torrents)
                 services[task.downloader] = service
 
             service, downloader_torrents = downloader_cache[task.downloader]
@@ -2181,7 +2186,7 @@ class BrushFlow(_PluginBase):
                     expired, expired_reason = self.__promotion_expired(torrent_info, torrent_task)
                     timed_out = bool(
                         task.download_time
-                        and torrent_info.get("downloaded", 0) < torrent_info.get("total_size", 0)
+                        and self._torrent_complete(torrent_info) is False
                         and torrent_info.get("dltime", 0) >= float(task.download_time) * 3600
                     )
                     if expired:
@@ -2203,9 +2208,7 @@ class BrushFlow(_PluginBase):
                             "pre_delete_reason": pre_delete_reason,
                             "conditional_reason": conditional_reason if should_delete else "",
                             "proxy_delete": task.proxy_delete,
-                            "completed": bool(
-                                torrent_size > 0 and torrent_info.get("downloaded", 0) >= torrent_size
-                            ),
+                            "completed": self._torrent_complete(torrent_info) is True,
                             "hit_and_run": bool(torrent_task.get("hit_and_run")),
                             "seeding_time": torrent_info.get("seeding_time", 0),
                         }
@@ -2430,18 +2433,25 @@ class BrushFlow(_PluginBase):
             for item in conditional_hashes
             if item in torrent_info_map
         )
-        if total_size > min_size:
-            remaining_hashes = [
-                self.__get_hash(torrent)
-                for torrent in remaining_torrents
-                if self.__get_hash(torrent) not in delete_hashes
+        planned_hashes = set(delete_hashes)
+        remaining_hashes = [
+            torrent_hash
+            for torrent_hash, info in torrent_info_map.items()
+            if torrent_hash
+            and torrent_hash not in planned_hashes
+            and torrent_hash in torrent_tasks
+            and not torrent_tasks[torrent_hash].get("hit_and_run")
+            and self._torrent_complete(info) is True
+        ]
+        # qBittorrent may interpret an empty ID filter as all torrents.
+        if total_size > min_size and remaining_hashes:
+            completed = self.downloader.get_completed_torrents(ids=remaining_hashes) or []
+            completed_hashes = {self.__get_hash(torrent) for torrent in completed}
+            candidates = [
+                (torrent_hash, torrent_info_map[torrent_hash])
+                for torrent_hash in remaining_hashes
+                if torrent_hash in completed_hashes
             ]
-            completed = self.downloader.get_completed_torrents(ids=remaining_hashes)
-            candidates = []
-            for torrent in completed:
-                torrent_hash = self.__get_hash(torrent)
-                info = torrent_info_map.get(torrent_hash) or self.__get_torrent_info(torrent)
-                candidates.append((torrent_hash, info))
             candidates.sort(key=lambda item: item[1].get("seeding_time", 0), reverse=True)
             for torrent_hash, torrent_info in candidates:
                 if total_size <= min_size:
@@ -2503,6 +2513,7 @@ class BrushFlow(_PluginBase):
             "freedate_diff": None,
             "ratio": torrent_info.get("ratio", 0),
             "downloaded": torrent_info.get("downloaded", 0),
+            "progress": torrent_info.get("progress"),
             "uploaded": torrent_info.get("uploaded", 0),
             "seeding_time": torrent_info.get("seeding_time", 0),
             "deleted": False,
@@ -2582,6 +2593,29 @@ class BrushFlow(_PluginBase):
             logger.error(f"处理种子下载提示地址失败：{str(err)}")
             return torrent_url
 
+    def __active_download_failures(self) -> Dict[str, float]:
+        """清理到期的间接下载退避记录。"""
+        stored = self._current_task_data("download_failures", {})
+        if not isinstance(stored, dict):
+            return {}
+        now = time.time()
+        active = {
+            key: retry_at
+            for key, retry_at in stored.items()
+            if isinstance(retry_at, (int, float)) and math.isfinite(retry_at) and retry_at > now
+        }
+        if len(active) != len(stored):
+            self._save_current_task_data("download_failures", active)
+        return active
+
+    def __record_download_failure(self, key: str, failures: Dict[str, float]) -> None:
+        now = datetime.now(ZoneInfo(settings.TZ))
+        next_day = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        failures[key] = next_day.timestamp()
+        if len(failures) > 256:
+            failures = dict(sorted(failures.items(), key=lambda item: item[1], reverse=True)[:256])
+        self._save_current_task_data("download_failures", failures)
+
     def __download(self, torrent: TorrentInfo) -> Optional[str]:
         """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
         task = self._get_task_config()
@@ -2593,7 +2627,15 @@ class BrushFlow(_PluginBase):
         torrent_content: Union[str, bytes] = torrent.enclosure
         proxies = settings.PROXY if torrent.site_proxy else None
         cookies = torrent.site_cookie
-        if isinstance(torrent_content, str) and torrent_content.startswith("["):
+        indirect_download = isinstance(torrent_content, str) and torrent_content.startswith("[")
+        failure_key = None
+        if indirect_download:
+            identity = f"{torrent.site}\x1f{torrent.page_url or ''}\x1f{torrent_content}"
+            failure_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            failures = self.__active_download_failures()
+            if failure_key in failures:
+                logger.info(f"刷流任务 [{task.name}] 跳过当日退避种子：{torrent.title}")
+                return None
             torrent_content = self.__get_redict_url(
                 torrent_content,
                 proxies=proxies,
@@ -2609,16 +2651,31 @@ class BrushFlow(_PluginBase):
         service = self.service_info
         if not downloader or not service:
             return None
-        if task.dedupe_hash:
-            if isinstance(torrent_content, str) and not torrent_content.startswith("magnet:"):
-                try:
-                    response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(url=torrent_content)
-                    if response is None or not response.ok:
-                        raise ValueError("download failed")
-                    torrent_content = response.content
-                except Exception:
-                    raise IdentityUnavailable("获取种子内容失败，暂缓新增") from None
+        if isinstance(torrent_content, str) and not torrent_content.startswith("magnet:"):
+            if indirect_download:
+                response = RequestUtils(cookies=None, proxies=proxies, ua=torrent.site_ua).get_res(
+                    url=torrent_content
+                )
+                if response is None or not response.ok:
+                    return None
+                torrent_content = response.content
+            else:
+                download_torrent = copy.copy(torrent)
+                download_torrent.enclosure = torrent_content
+                download_torrent.site_cookie = cookies
+                torrent_content, _, _ = DownloadChain().download_torrent(download_torrent)
+                if not torrent_content:
+                    return None
+        try:
+            if isinstance(torrent_content, bytes) and torrent_content.startswith(b"magnet:"):
+                torrent_content = torrent_content.decode("utf-8")
             candidate_hashes = content_hashes(torrent_content)
+        except (IdentityUnavailable, UnicodeError):
+            if failure_key is not None:
+                self.__record_download_failure(failure_key, failures)
+            logger.warning(f"刷流任务 [{task.name}] 返回内容不是有效的种子或磁力链接：{torrent.title}")
+            return None
+        if task.dedupe_hash:
             current_hashes, _ = inventory(service)
             if candidate_hashes & current_hashes:
                 raise DuplicateTorrent("下载器已有相同 Hash（含辅种任务）")
@@ -2627,12 +2684,6 @@ class BrushFlow(_PluginBase):
             up_limit = up_speed * 1024 if up_speed else None
             down_limit = down_speed * 1024 if down_speed else None
             random_tag = StringUtils.generate_random_str(10)
-            if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
-                response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(
-                    url=torrent_content
-                )
-                if response and response.ok:
-                    torrent_content = response.content
             if not downloader.add_torrent(
                 content=torrent_content,
                 download_dir=task.save_path,
@@ -2648,12 +2699,6 @@ class BrushFlow(_PluginBase):
                 logger.error(f"刷流任务 [{task.name}] 获取种子 Hash 失败")
             return torrent_hash
         if downloader_helper.is_downloader("transmission", service=service):
-            if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
-                response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(
-                    url=torrent_content
-                )
-                if response and response.ok:
-                    torrent_content = response.content
             added_torrent = downloader.add_torrent(
                 content=torrent_content,
                 download_dir=task.save_path,
@@ -2707,6 +2752,21 @@ class BrushFlow(_PluginBase):
             logger.error(f"获取种子标签失败：{str(err)}")
             return []
 
+    @staticmethod
+    def _torrent_complete(info: dict) -> Optional[bool]:
+        """优先使用下载器完成度，旧记录缺少该字段时才沿用传输量。"""
+        try:
+            if "progress" in info:
+                progress = float(info["progress"])
+                return progress >= 1 if math.isfinite(progress) and 0 <= progress <= 1 else None
+            size = float(info.get("total_size") or info.get("size"))
+            downloaded = float(info["downloaded"])
+            if math.isfinite(size) and math.isfinite(downloaded) and size > 0 and downloaded >= 0:
+                return downloaded >= size
+        except (KeyError, TypeError, ValueError):
+            pass
+        return None
+
     def __get_torrent_info(self, torrent: Any) -> dict:
         """统一提取 qBittorrent 与 transmission-rpc v7 种子状态"""
         now_timestamp = int(time.time())
@@ -2723,6 +2783,7 @@ class BrushFlow(_PluginBase):
             ratio = torrent.get("ratio") or 0
             uploaded = torrent.get("uploaded") or 0
             downloaded = torrent.get("downloaded") or 0
+            progress = torrent.get("progress")
             total_size = torrent.get("total_size") or 0
             tags = torrent.get("tags") or ""
             tracker = torrent.get("tracker") or ""
@@ -2739,10 +2800,15 @@ class BrushFlow(_PluginBase):
             dltime = now_timestamp - added_on if added_on else 0
             iatime = now_timestamp - activity_timestamp if activity_timestamp else 0
             total_size = getattr(torrent, "total_size", 0) or 0
-            progress = getattr(torrent, "progress", 0) or 0
-            downloaded = int(total_size * progress / 100)
+            percentage = getattr(torrent, "progress", None)
+            progress = percentage / 100 if percentage is not None else None
+            downloaded = getattr(torrent, "downloaded_ever", None)
+            if downloaded is None:
+                downloaded = int(total_size * (progress or 0))
             ratio = getattr(torrent, "ratio", 0) or 0
-            uploaded = int(downloaded * ratio)
+            uploaded = getattr(torrent, "uploaded_ever", None)
+            if uploaded is None:
+                uploaded = int(downloaded * ratio)
             tags = getattr(torrent, "labels", None) or ""
             tracker_list = getattr(torrent, "tracker_list", None)
             tracker = tracker_list[0] if tracker_list else ""
@@ -2754,6 +2820,7 @@ class BrushFlow(_PluginBase):
             "ratio": ratio,
             "uploaded": uploaded,
             "downloaded": downloaded,
+            "progress": progress,
             "avg_upspeed": avg_upspeed,
             "iatime": iatime,
             "dltime": dltime,

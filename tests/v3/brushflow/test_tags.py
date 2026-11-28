@@ -11,6 +11,9 @@ from unittest.mock import MagicMock, PropertyMock, patch
 from app.plugins.brushflow import BrushFlow, BrushTaskConfig
 
 
+TORRENT_BYTES = b"d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrstee"
+
+
 class FakeSite:
     """模拟 SiteOper().get() 返回的站点对象"""
 
@@ -75,11 +78,10 @@ class TestDownloadTags:
             type(plugin), "service_info", new_callable=PropertyMock, return_value=mock_service
         )
         patch_helper = patch("app.plugins.brushflow.DownloaderHelper", return_value=mock_dh)
-        patch_request = patch("app.plugins.brushflow.RequestUtils", return_value=MagicMock(ok=False))
-        return patch_service, patch_helper, patch_request
+        return patch_service, patch_helper
 
     def test_qb_download_applies_guard_and_readable_tags(self):
-        task = _make_task()
+        task = _make_task({"dedupe_hash": False})
         plugin = _make_plugin(task)
         torrent = MagicMock()
         torrent.enclosure = "http://example.com/seed.torrent"
@@ -91,14 +93,17 @@ class TestDownloadTags:
         downloader = MagicMock()
         downloader.add_torrent.return_value = True
         downloader.get_torrent_id_by_tag.return_value = "hash123"
-        patch_service, patch_helper, patch_request = self._mock_qb_environment(plugin, downloader)
+        patch_service, patch_helper = self._mock_qb_environment(plugin, downloader)
         with patch("app.plugins.brushflow.SiteOper") as mock_site_oper, \
-             patch_service, patch_helper, patch_request:
+             patch_service, patch_helper, patch("app.plugins.brushflow.DownloadChain") as chain:
             mock_site_oper.return_value.get.return_value = FakeSite("聆音")
+            chain.return_value.download_torrent.return_value = (TORRENT_BYTES, None, None)
             result = plugin._BrushFlow__download(torrent)
+            assert chain.return_value.download_torrent.call_args.args[0].enclosure == torrent.enclosure
 
         assert result == "hash123"
         _, kwargs = downloader.add_torrent.call_args
+        assert kwargs["content"] == TORRENT_BYTES
         assert kwargs["tag"][:3] == ["已整理", "刷流", "刷流-聆音"]
         # 保留用于定位种子 Hash 的临时唯一标签。
         assert len(kwargs["tag"]) == 4
@@ -106,7 +111,7 @@ class TestDownloadTags:
         assert lookup_tag in kwargs["tag"]
 
     def test_transmission_download_applies_guard_and_readable_labels(self):
-        task = _make_task()
+        task = _make_task({"dedupe_hash": False})
         plugin = _make_plugin(task)
         torrent = MagicMock()
         torrent.enclosure = "http://example.com/seed.torrent"
@@ -126,12 +131,15 @@ class TestDownloadTags:
         with patch("app.plugins.brushflow.SiteOper") as mock_site_oper, \
              patch.object(type(plugin), "service_info", new_callable=PropertyMock, return_value=mock_service), \
              patch("app.plugins.brushflow.DownloaderHelper", return_value=mock_dh), \
-             patch("app.plugins.brushflow.RequestUtils", return_value=MagicMock(ok=False)):
+             patch("app.plugins.brushflow.DownloadChain") as chain:
             mock_site_oper.return_value.get.return_value = FakeSite("聆音")
+            chain.return_value.download_torrent.return_value = (TORRENT_BYTES, None, None)
             result = plugin._BrushFlow__download(torrent)
+            assert chain.return_value.download_torrent.call_args.args[0].enclosure == torrent.enclosure
 
         assert result == "hashxyz"
         _, kwargs = downloader.add_torrent.call_args
+        assert kwargs["content"] == TORRENT_BYTES
         assert kwargs["labels"] == ["已整理", "刷流", "刷流-聆音"]
 
 
