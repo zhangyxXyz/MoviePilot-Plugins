@@ -274,7 +274,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.12.0"
+    plugin_version = "6.12.1"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -2191,6 +2191,7 @@ class BrushFlow(_PluginBase):
                     reset_tasks.append(torrent_tasks[torrent_hash])
             elif existing:
                 unmanaged_tasks[torrent_hash] = torrent_tasks.pop(torrent_hash)
+                unmanaged_tasks[torrent_hash].pop("flow_pause_pending", None)
                 if unmanaged_tasks[torrent_hash].get("flow_hold"):
                     unmanaged_tasks[torrent_hash]["flow_hold"]["reason"] = "人工接管"
                 removed_tasks.append(unmanaged_tasks[torrent_hash])
@@ -2690,6 +2691,7 @@ class BrushFlow(_PluginBase):
         for torrent_hash in missing_hashes:
             torrent_task = torrent_tasks[torrent_hash]
             torrent_task.update({"deleted": True, "deleted_time": time.time()})
+            torrent_task.pop("flow_pause_pending", None)
             if torrent_task.get("flow_hold"):
                 torrent_task["flow_hold"]["reason"] = "人工接管"
             deleted_tasks.append(torrent_task)

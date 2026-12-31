@@ -37,10 +37,12 @@ def read(qb, key):
 
 def read_after(qb, h, before, confirmed):
     """qB 接受指令后可能暂时返回旧状态。只重读，绝不重放动作。"""
-    for delay in (0, 0.15, 0.35, 0.5):
+    for delay in (0, 0.15, 0.35, 0.5, 1, 2):
         if delay:
             time.sleep(delay)
         current = read(qb, h)
+        if not current:
+            continue
         if confirmed(current) or not before(current):
             return current
     return current
@@ -101,6 +103,40 @@ class Watch:
                 self.progress.pop(identity, None)
                 self.review.pop(identity, None)
 
+    def _confirm_pause(self, qb, h, rec, task, pending, stopped, allowed):
+        """只跟进已受理的暂停。标签写入没有布尔回执，以下载器读回为准。"""
+        hold = pending["hold"]
+        mark = hold["reason"]
+        original = set(pending["tags"])
+
+        def same(r, expected):
+            return (r.get("added_on") == hold["added"] and incomplete(r)
+                    and [r["completed"], r.get("downloaded")] == hold["baseline"]
+                    and r["amount_left"] == pending["left"] and tags(r) == expected
+                    and not r.get("dlspeed") and not r.get("upspeed"))
+
+        def marked(r):
+            return r.get("state") in STOPPED and same(r, original | {mark})
+
+        if stopped.get("state") not in STOPPED or not allowed(stopped):
+            return "暂停状态或考核许可变化，保留任务"
+        if not pending["sent"]:
+            if not same(stopped, original):
+                return "暂停后任务身份、进度或标签变化，保留任务"
+            self.reserved.pop((task.downloader, h), None)
+            pending["sent"] = True
+            rec["flow_pause_pending"] = pending
+            qb.set_torrents_tag(ids=[h], tags=[mark])
+            stopped = read_after(qb, h, lambda r: r.get("state") in STOPPED and same(r, original), marked)
+            if not stopped or (stopped.get("state") in STOPPED and same(stopped, original)):
+                return "已暂停，标记未确认，下轮复核"
+            rec.pop("flow_pause_pending", None)
+        if not marked(stopped):
+            return "已暂停，标记未确认，需人工核对"
+        self.progress.pop((task.id, h), None)
+        rec["flow_hold"] = hold
+        return mark + "，已确认暂停"
+
     def evaluate(
         self,
         row,
@@ -156,6 +192,21 @@ class Watch:
             and rec.get("flow_added_at", added) == added
             and incomplete(row)
         )
+        # 只消费一次。上轮未收到暂停回执的任务、旧暂停及仅带标签的任务没有此凭据。
+        pending = rec.pop("flow_pause_pending", None)
+        if pending:
+            self.progress.pop(identity, None)
+            hold = pending["hold"]
+            expected = set(pending["tags"]) | ({hold["reason"]} if pending["sent"] else set())
+            if (not valid or state not in STOPPED or own.get("reason") == "人工接管"
+                    or not cfg.global_stall_pause or not task.allow_stall_pause
+                    or not 0 <= now - hold["time"] <= min(2 * task.check_interval, cfg.global_retry_minutes) * 60
+                    or hold["added"] != added or current != expected
+                    or hold["baseline"] != [row["completed"], row.get("downloaded")]
+                    or pending["left"] != row["amount_left"]):
+                return "暂停复核超时或任务变化，不自动重试"
+            fresh = read(qb, h)
+            return self._confirm_pause(qb, h, rec, task, pending, fresh, allowed)
         if (
             own
             and own.get("reason") == "刷流停滞"
@@ -285,19 +336,9 @@ class Watch:
         fresh = read(qb, h)
         if not matches(fresh, RUNNING, current) or not allowed(fresh):
             return "暂停前状态变化"
-        acknowledged = qb.stop_torrents(ids=[h])
-        stopped = read_after(qb, h, lambda r: matches(r, RUNNING, current),
-                             lambda r: matches(r, STOPPED, current))
-        if not matches(stopped, STOPPED, current) or not acknowledged:
-            return "暂停待核实"
-        self.reserved.pop((task.downloader, h), None)
-        qb.set_torrents_tag(ids=[h], tags=[mark])
-        marked = read_after(qb, h, lambda r: matches(r, STOPPED, current),
-                            lambda r: matches(r, STOPPED, current | {mark}))
-        if not matches(marked, STOPPED, current | {mark}):
-            return "已暂停，标记未确认，需人工核对"
-        self.progress.pop(identity, None)
-        rec["flow_hold"] = dict(
+        if qb.stop_torrents(ids=[h]) is not True:
+            return "暂停指令未获确认，需人工核对"
+        hold = dict(
             added=added, reason=mark, time=now, attempts=attempts,
             baseline=[done, row.get("downloaded")],
             verified_retries=own.get("verified_retries", 0) if own.get("reason") == "重试中" else 0,
@@ -305,4 +346,13 @@ class Watch:
                            and attempts == cfg.global_retry_limit and attempts > 0
                            and own.get("verified_retries") == attempts and not expired),
         )
-        return mark + "，已确认暂停"
+        pending = dict(hold=hold, tags=sorted(current), left=row["amount_left"], sent=False)
+        self.progress.pop(identity, None)
+        stopped = read_after(qb, h, lambda r: matches(r, RUNNING, current),
+                             lambda r: matches(r, STOPPED, current))
+        if not stopped or matches(stopped, RUNNING, current):
+            rec["flow_pause_pending"] = pending
+            return "暂停待核实，下轮复核"
+        if not matches(stopped, STOPPED, current):
+            return "暂停后任务身份、进度或标签变化，保留任务"
+        return self._confirm_pause(qb, h, rec, task, pending, stopped, allowed)

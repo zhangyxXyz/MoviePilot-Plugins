@@ -188,10 +188,17 @@ def test_no_pause_ownership_without_confirmed_stop_and_mark(trial):
     trial.qb.pause_effect = False
     assert "待核实" in trial.run(expiry=NOW)
     assert "flow_hold" not in trial.rec
-    trial.qb.pause_effect = True
+    trial.run(300, expiry=NOW)
+    assert trial.qb.calls == [("pause", HASH)]
+    assert "flow_pause_pending" not in trial.rec
+
+
+def test_missing_tag_does_not_grant_ownership(trial):
     trial.qb.mark_effect = False
     assert "标记未确认" in trial.run(expiry=NOW)
+    trial.run(300, expiry=NOW)
     assert "flow_hold" not in trial.rec
+    assert trial.qb.calls == [("pause", HASH), ("mark", HASH)]
 
 
 def test_raced_progress_or_task_identity_change_prevents_pause(trial):
@@ -294,7 +301,10 @@ def test_two_sites_share_three_slots_released_only_after_stop_readback(flow, tri
     trial.run(expiry=NOW)
     assert count() == 3
     qb.pause_effect = True
-    trial.run(expiry=NOW)
+    # 下载器本轮才显示任务已经暂停。复核时不重复发出暂停。
+    trial.row.update(state="stoppedDL")
+    trial.run(300, expiry=NOW)
+    assert qb.calls.count(("pause", HASH)) == 1
     assert count() == 2
     flow._watch.reserve("qb", "e", "站点二", NOW)
     assert count() == 3
@@ -425,3 +435,139 @@ def test_global_slot_snapshot_uses_admission_read_and_handles_offline(flow, tria
     allowed, reason = check()
     assert not allowed and "不可用" in reason
     assert flow._watch.slots == dict(at=NOW, unavailable=True)
+
+
+@pytest.fixture
+def delayed_stop(trial, monkeypatch):
+    """模拟暂停成功但任务列表跨轮才更新。"""
+    from app.plugins.brushflow import stall
+
+    monkeypatch.setattr(stall.time, "sleep", lambda delay: None)
+    original = trial.qb.get_torrents
+    old = deepcopy(trial.row)
+
+    def late(ids=None):
+        if ("pause", HASH) in trial.qb.calls:
+            return [deepcopy(old)], False
+        return original(ids)
+
+    trial.run()
+    monkeypatch.setattr(trial.qb, "get_torrents", late)
+    assert "暂停待核实" in trial.run(1800)
+    assert trial.qb.calls == [("pause", HASH)]
+    assert "flow_hold" not in trial.rec
+    monkeypatch.setattr(trial.qb, "get_torrents", original)
+    trial.watch = Watch()
+    return trial
+
+
+def test_delayed_stop_confirm_once_after_reload_and_retry_from_original_time(delayed_stop):
+    trial = delayed_stop
+    assert "已确认暂停" in trial.run(2100)
+    assert trial.rec["flow_hold"]["time"] == NOW + 1800
+    assert "flow_pause_pending" not in trial.rec
+    assert "等待" in trial.run(8999)
+    assert "启动重试" in trial.run(9000)
+    assert trial.qb.calls == [("pause", HASH), ("mark", HASH), ("start", HASH), ("clear", HASH)]
+
+
+@pytest.mark.parametrize("change", [
+    dict(added_on=NOW), dict(completed=41), dict(downloaded=15), dict(amount_left=59),
+    dict(tags="刷流,站点一,已整理,勿暂停"), dict(state="checkingDL"), dict(state="stoppedUP"),
+])
+def test_pause_confirmation_never_claims_a_changed_task(delayed_stop, change):
+    trial = delayed_stop
+    trial.row.update(change)
+    trial.run(2100)
+    trial.run(9200)
+    assert "flow_hold" not in trial.rec and "flow_pause_pending" not in trial.rec
+    assert trial.qb.calls == [("pause", HASH)]
+
+
+@pytest.mark.parametrize("elapsed,allowed", [(2100, False), (9000, True)])
+def test_late_confirmation_requires_timely_authorization(delayed_stop, elapsed, allowed):
+    trial = delayed_stop
+    trial.run(elapsed, allowed=allowed)
+    trial.run(9700)
+    assert trial.qb.calls == [("pause", HASH)]
+    assert "flow_hold" not in trial.rec and "flow_pause_pending" not in trial.rec
+
+
+def test_stop_without_ack_even_if_now_stopped_is_not_owned(trial, monkeypatch):
+    def pause(ids):
+        trial.row.update(state="stoppedDL")
+        return False
+
+    monkeypatch.setattr(trial.qb, "stop_torrents", pause)
+    trial.run()
+    assert "未获确认" in trial.run(1800)
+    trial.run(2100)
+    assert "flow_hold" not in trial.rec and "flow_pause_pending" not in trial.rec
+    assert not trial.qb.calls
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_late_tag_must_still_exist_and_is_never_reapplied(trial, monkeypatch, remove):
+    from app.plugins.brushflow import stall
+
+    monkeypatch.setattr(stall.time, "sleep", lambda delay: None)
+    original = trial.qb.get_torrents
+    initial_tags = trial.row["tags"]
+
+    def cached(ids=None):
+        if ("mark", HASH) in trial.qb.calls:
+            return [dict(trial.row, tags=initial_tags)], False
+        return original(ids)
+
+    trial.run()
+    monkeypatch.setattr(trial.qb, "get_torrents", cached)
+    assert "标记未确认" in trial.run(1800)
+    assert "flow_hold" not in trial.rec
+    monkeypatch.setattr(trial.qb, "get_torrents", original)
+    if remove:
+        trial.row["tags"] = initial_tags
+    trial.run(2100)
+    assert trial.qb.calls == [("pause", HASH), ("mark", HASH)]
+    assert ("flow_hold" in trial.rec) is not remove
+    assert "flow_pause_pending" not in trial.rec
+
+
+def test_brief_empty_read_and_slow_client_do_not_repeat_write(trial, monkeypatch):
+    from app.plugins.brushflow import stall
+
+    monkeypatch.setattr(stall.time, "sleep", lambda delay: None)
+    old = deepcopy(trial.row)
+    original = trial.qb.get_torrents
+    results = iter([([], True), ([], False), ([old], False), ([old], False)])
+
+    def late(ids=None):
+        if ("pause", HASH) in trial.qb.calls:
+            return next(results, original(ids))
+        return original(ids)
+
+    trial.run()
+    monkeypatch.setattr(trial.qb, "get_torrents", late)
+    assert "已确认暂停" in trial.run(1800)
+    assert trial.qb.calls == [("pause", HASH), ("mark", HASH)]
+    assert "flow_pause_pending" not in trial.rec
+
+
+def test_stop_and_tag_visible_on_separate_checks(delayed_stop):
+    trial = delayed_stop
+    trial.qb.mark_effect = False
+    assert "标记未确认" in trial.run(2100)
+    assert "flow_hold" not in trial.rec
+    trial.row["tags"] += ",刷流停滞"
+    assert "已确认暂停" in trial.run(2400)
+    assert trial.rec["flow_hold"]["time"] == NOW + 1800
+    assert "flow_pause_pending" not in trial.rec
+    assert trial.qb.calls == [("pause", HASH), ("mark", HASH)]
+
+
+def test_former_owner_cannot_reacquire_manually_paused_task(delayed_stop):
+    trial = delayed_stop
+    trial.rec["flow_hold"] = dict(reason="人工接管", added=trial.row["added_on"])
+    trial.run(2100)
+    assert trial.rec["flow_hold"]["reason"] == "人工接管"
+    assert "flow_pause_pending" not in trial.rec
+    assert trial.qb.calls == [("pause", HASH)]
