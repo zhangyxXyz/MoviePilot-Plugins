@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { announceColor, dateTime, sharedReviewHash } from './utils'
+import { announceColor, dateTime, sharedReviewHash, reportedSuccessWithWarning } from './utils'
 
 const props = defineProps({ ends: { type: Array, required: true } })
 const sharedHash = computed(() => sharedReviewHash(props.ends))
@@ -24,8 +24,17 @@ function stateColor(state) {
         <div>
           <dt>上报</dt>
           <dd class="review-announce">
-            <VChip variant="tonal" size="small" :color="announceColor(end.announce)">{{ end.announce || '待核验' }}</VChip>
+            <VChip v-if="reportedSuccessWithWarning(end)" variant="tonal" size="small" color="info">客户端报成功</VChip>
+            <VChip v-else variant="tonal" size="small" :color="announceColor(end.announce)">{{ end.announce || '待核验' }}</VChip>
+            <VChip v-for="note in end.announce_issues" :key="note" variant="tonal" size="small" color="warning">{{ note }}</VChip>
             <time v-if="end.announce_at">{{ dateTime(end.announce_at) }}</time>
+          </dd>
+        </div>
+        <div v-if="end.issue">
+          <dt>任务</dt>
+          <dd>
+            <strong class="text-warning">{{ end.issue.source }} · {{ end.issue.category }}</strong>
+            <div>{{ end.issue.reason }}</div>
           </dd>
         </div>
         <div><dt>文件</dt><dd>{{ end.files || '待核验' }}</dd></div>

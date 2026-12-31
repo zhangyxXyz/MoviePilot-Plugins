@@ -14,7 +14,7 @@ from app.sdk.logging import logger
 from app.sdk.scheduler import add_plugin_once_job, remove_plugin_once_job
 from app.api.dependencies.auth import get_current_active_manage_user
 from .policy import Config, finite
-from . import engine, online, detail, reseed, duplicate, zero_reseed
+from . import engine, online, detail, reseed, duplicate, zero_reseed, transfer
 from .gateway import Gateway
 
 _LOCK = threading.RLock()
@@ -26,7 +26,7 @@ class HitAndRun(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png"
     )
-    plugin_version = "2.8.0"
+    plugin_version = "2.8.1"
     plugin_author = "seiun, InfinityPacer"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "hitandrun_"
@@ -116,6 +116,7 @@ class HitAndRun(_PluginBase):
                 ("/scan", self.scan, "POST"),
                 ("/verify", self.verify, "POST"),
                 ("/reseeds", self.verify_reseeds, "POST"),
+                ("/transfers", self.verify_transfers, "POST"),
                 ("/duplicate", self.verify_duplicate, "POST"),
             ]
         ]
@@ -258,6 +259,87 @@ class HitAndRun(_PluginBase):
         add_plugin_once_job(
             self.__class__.__name__, "events", self.run, "H&R 下载事件检查", delay_seconds=2
         )
+
+    def verify_transfers(self, payload: dict, _: object = Depends(get_current_active_manage_user)):
+        """补核旧版交接。仅管理员可提交已核实的绑定。默认预览，按哈希逐个复核。"""
+        keys = payload.get("hashes")
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 10
+                or not all(isinstance(k, str) and re.fullmatch("[a-f0-9]{40}", k) for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise HTTPException(400, "请提交 1 至 10 个不同的历史任务")
+        if not self._running.acquire(blocking=False):
+            raise HTTPException(409, "正在核验，请稍后重试")
+        try:
+            # 接口只能点选管理员已在本机逐项核实的交接，不能上传站内编号或伪造达标数据。
+            manifest = transfer.manifest(self.get_data_path(), keys, time.time())
+            if not manifest:
+                raise HTTPException(409, "无有效的本地交接核对清单")
+            apply = payload.get("apply") is True
+            results = []
+            with _LOCK:
+                cfg, stop = self._config, self._stop
+                records = self.get_data("records") or {}
+                events = self.get_data("events") or {}
+                caches = self.get_data("site_checks") or {}
+            gateway = Gateway(cfg.sites)
+            changed = {}
+            for h in keys:
+                detail = dict(hash=h, eligible=False, removed=[])
+                results.append(detail)
+                if stop.is_set() or self._config is not cfg:
+                    detail.update(reason="设置已更改，请重新核对")
+                    continue
+                item = manifest["items"][h]
+                source, archive = manifest["source"], manifest["archive"]
+                try:
+                    verdict = transfer.legacy(cfg, gateway, self.get_data, records, events, caches,
+                                              source, archive, item, time.time())
+                except Exception as exc:
+                    detail.update(reason=f"补核未完成（{type(exc).__name__}）")
+                    continue
+                if isinstance(verdict, str):
+                    detail.update(reason=verdict)
+                    continue
+                current, outcome, basis = verdict
+                bind_only = not outcome["would_remove"]
+                detail.update(eligible=not bind_only, bind_only=bind_only, reason=basis)
+                if not apply:
+                    continue
+                key, sk = f"{archive}:{h}", f"{source}:{h}"
+                with _LOCK:
+                    latest = self.get_data("events") or {}
+                    if (stop.is_set() or self._config is not cfg or key in latest
+                            or latest.get(sk) != events.get(sk)):
+                        detail.update(eligible=False, reason="核对期间任务变化")
+                        continue
+                    self._fresh.pop(key, None)
+                    if bind_only:
+                        if payload.get("bind_pending") is not True:
+                            continue
+                        current.update(outcome)
+                        current.update(checked_at=time.time())
+                        changed[key] = current
+                        continue
+                    _, removed = engine.write_labels(gateway, current, outcome, stop, current["tags"])
+                    if not removed:
+                        detail.update(eligible=False, reason="标签写入或读回未确认，请复查")
+                        continue
+                    current.update(outcome)
+                    current.update(tags=sorted(set(current["tags"]) - set(removed)), checked_at=time.time())
+                    changed[key] = current
+                    detail.update(removed=removed)
+            if changed:
+                with _LOCK:
+                    latest = self.get_data("records") or {}
+                    merged = {k: v for k, v in changed.items() if latest.get(k) == records.get(k)}
+                    if merged:
+                        latest.update(merged)
+                        self.save_data("records", latest)
+                    for detail in results:
+                        detail["recorded"] = f'{manifest["archive"]}:{detail["hash"]}' in merged
+            return {"success": True, "data": results}
+        finally:
+            self._running.release()
 
     def verify_duplicate(self, payload: dict, _: object = Depends(get_current_active_manage_user)):
         """管理员复核重复种。可导入已核实的历史详情绑定，不改任务、标签和普通考核结论。"""
@@ -515,7 +597,7 @@ class HitAndRun(_PluginBase):
         finally:
             _LOCK.release()
 
-    def inherit_assessment(self, source_name, target_name, torrent_hash, source_added_at, target_added_at):
+    def inherit_assessment(self, source_name, target_name, torrent_hash, source_added_at, target_added_at, *, copied_labels=()):
         """仅供交接确认后调用。两端须同哈希、同站点、同次下载，目标仍有考核时拒绝。"""
         if source_name == target_name or not finite(target_added_at) or not finite(source_added_at):
             return False
@@ -553,37 +635,23 @@ class HitAndRun(_PluginBase):
             original = db.get(sk)
             if not original or original.get("added_at") != src["added_at"]:
                 return False
-            if set(src["tags"]) & cfg.protection or dst["added_at"] < src["added_at"]:
-                return False
             if any(sid not in gateway.policies or sid not in gateway.sites for sid in src["site_ids"]):
                 return False
+            events = self.get_data("events") or {}
+            if sk in events or tk in events or original.get("downloader") != source_name:
+                return False
             current = engine.prepare(dst, target, cfg, db.get(tk), None)
-            if (
-                current.get("restrictions")
-                or current.get("identity_conflict")
-                or (set(dst["tags"]) & cfg.protection) - set(current.get("owned", []))
-            ):
+            if current.get("downloader") != target_name:
                 return False
-            if current.get("torrent_ids") and current["torrent_ids"] != original.get("torrent_ids"):
+            caches = self.get_data("site_checks") or {}
+            if not transfer.inherit(src, dst, original, current, cfg, target, gateway, caches,
+                                    copied_labels, source_result.get("exempt"), time.time()):
                 return False
-            # 免考限下载器。交接双方独立命中时只确认目标，不传递来源的结论、标签或回收许可。
-            if source_result.get("exempt") or set(dst["site_ids"]) & set(target.exempt_site_ids):
-                outcome = engine.plan(dst, target, cfg, current, gateway, self.get_data("site_checks") or {}, time.time())
-                return bool(outcome["exempt"] and outcome["can_transfer"]
-                            and not outcome["would_add"] and not outcome["would_remove"])
-            current.update(
-                origin_added_at=original.get("origin_added_at") or src["added_at"],
-                torrent_ids=original.get("torrent_ids", {}),
-                signals=original.get("signals", {}),
-                inherited={
-                    str(sid): dict(
-                        binding=online.fingerprint(gateway.policies[sid], gateway.sites[sid]),
-                        policy=gateway.policies[sid].model_dump(),
-                    )
-                    for sid in src["site_ids"]
-                },
-                history_exempt=False,
-            )
+            if source_result.get("exempt") and not current["torrent_ids"] and not current["transfer_source"]["copied"]:
+                return True
+            # 交接记录本身不签发任何操作许可。下次扫描由目标侧重新生成。
+            current.pop("verified_pass", None)
+            current.update(can_pause=False, can_transfer=False, reclaim_until=0)
             db[tk] = current
             self.save_data("records", db)
             self._fresh.pop(tk, None)

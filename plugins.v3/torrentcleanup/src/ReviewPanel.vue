@@ -13,7 +13,20 @@ const saveError = ref('')
 const sectionNames = { scope: '共用范围', patrol: '辅种巡检', archive: '旧版回收', unregistered: '失效退种' }
 const filter = ref('')
 const exactKind = ref('')
+const issueFilter = ref('')
+const rowKey = row => row.key || [row.kind, row.downloader, row.hash].join(':')
+const issueCategory = row => row.ends?.[0]?.issue?.category || '旧记录'
+const issueCounts = computed(() => {
+  const counts = {}
+  for (const row of result.value.items || []) {
+    if (row.kind !== '下载器异常') continue
+    const category = issueCategory(row)
+    counts[category] = (counts[category] || 0) + 1
+  }
+  return counts
+})
 function selectKind(name) {
+  issueFilter.value = ''
   exactKind.value = exactKind.value === name ? '' : name
   filter.value = exactKind.value
 }
@@ -76,8 +89,11 @@ const result = computed(() => props.state.reviews?.[props.kind] || {})
 const runtime = computed(() => props.state.runtime?.['review_' + props.kind] || {})
 const busy = computed(() => ['queued','running'].includes(runtime.value.status))
 const site = id => props.state.options.sites.find(s => s.value === id)?.title || '站点 ' + id
+const sharedCount = computed(() => (result.value.items || []).filter(i => i.informational).length)
 const items = computed(() => (result.value.items || []).filter(i => {
-  if (exactKind.value) return i.kind === exactKind.value
+  if (exactKind.value) return i.kind === exactKind.value &&
+    (!issueCounts.value[issueFilter.value] || issueCategory(i) === issueFilter.value)
+  if (!filter.value?.trim()) return !i.informational
   const text = [i.name, i.kind, i.reason, ...(i.site_ids || []).map(site), JSON.stringify(i.ends), i.old_hash, i.new_hash, i.downloader, i.hash, i.tracker, i.detail, i.hr].join(' ')
   return text.toLowerCase().includes((filter.value || '').trim().toLowerCase())
 }))
@@ -154,17 +170,31 @@ function save() {
         {{ name }} <strong class="review-count">{{ count }}</strong>
       </VChip>
     </div>
-    <VTextField v-if="result.items?.length" v-model="filter" label="按站点、名称、下载器、状态或哈希筛选" density="compact" clearable hide-details class="mb-3" @update:model-value="exactKind = ''" @click:clear="filter = ''" />
+    <p v-if="sharedCount && !filter?.trim()" class="text-caption text-medium-emphasis mb-3">
+      已识别 {{ sharedCount }} 条跨站共享，默认折叠。点击上方共享标签查看来源和核对结果。
+    </p>
+    <div v-if="exactKind === '下载器异常'" class="d-flex flex-wrap align-center ga-2 mb-4" role="group" aria-label="按异常原因筛选">
+      <span class="text-caption text-medium-emphasis">异常原因</span>
+      <VChip v-for="(count, category) in issueCounts" :key="category" class="review-filter" size="small"
+             color="warning" :variant="issueFilter === category ? 'flat' : 'tonal'"
+             :aria-pressed="issueFilter === category" :prepend-icon="issueFilter === category ? 'mdi-check' : undefined"
+             @click="issueFilter = issueFilter === category ? '' : category">
+        {{ category }} <strong class="review-count">{{ count }}</strong>
+      </VChip>
+    </div>
+    <VTextField v-if="result.items?.length" v-model="filter" label="按站点、名称、下载器、原因或哈希筛选" density="compact" clearable hide-details class="mb-3" @update:model-value="exactKind = ''" @click:clear="filter = ''" />
     <VExpansionPanels variant="accordion">
-      <VExpansionPanel v-for="row in items" :key="row.key || [row.kind, row.downloader, row.hash].join(':')">
+      <VExpansionPanel v-for="row in items" :key="rowKey(row)" :value="rowKey(row)">
         <VExpansionPanelTitle>
           <div class="review-entry">
             <div class="review-kind">
               <VChip variant="tonal" size="small" :color="reviewKindColor(row.kind)">{{ row.kind }}</VChip>
+              <VChip v-if="row.kind === '下载器异常'" variant="tonal" size="small" color="warning">{{ issueCategory(row) }}</VChip>
               <span>{{ row.site_ids?.map(site).join(' / ') || '站点待核验' }}</span>
             </div>
             <strong>{{ row.name }}</strong>
-            <div class="review-reason">{{ row.reason }}</div>
+            <div v-if="row.kind === '下载器异常' && !row.ends?.[0]?.issue" class="review-reason">旧记录未保存具体原因。点击「立即巡检」重新核对，不改任务和文件。</div>
+            <div v-else class="review-reason">{{ row.reason }}</div>
             <div v-if="isRetirement" class="text-caption text-medium-emphasis">
               {{ row.downloader }}<span v-if="row.count"> · 已核验 {{ row.count }} 次</span>
               <span v-if="row.due"> · 最早复查 {{ dateTime(row.due) }}</span>
@@ -199,6 +229,7 @@ function save() {
       <template v-if="busy">核对中…</template>
       <template v-else-if="!result.at">先保存范围，再检查实际任务。</template>
       <template v-else-if="kind === 'archive' && result.total === 0">暂无下载保护插件确认的洗版记录，旧任务和文件保持不变。</template>
+      <template v-else-if="sharedCount && !filter?.trim()">没有其他待核对的记录</template>
       <template v-else>没有符合条件的记录</template>
     </p>
     <VDialog v-model="editing" max-width="860" scrollable>

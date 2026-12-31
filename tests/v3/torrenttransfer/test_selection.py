@@ -170,7 +170,11 @@ def test_partial_selection_applied_before_verifying_and_deleting(transfer, autos
     else:
         t.qb.delete_torrents.assert_not_called()
     if autostart:
-        assert t.plugin.save_data.call_args.kwargs["value"]["to_download_id"] == t.tid
+        record = t.plugin.save_data.call_args.kwargs["value"]
+        assert record["to_download_id"] == t.tid
+        assert record["created_target"] is True
+        assert record["source_added_at"] == t.source["added_on"]
+        assert record["target_added_at"] == t.target["addedDate"]
         assert t.target["labels"] == ["分类/国产剧", "转移做种"]
         if not delete_source:
             assert handoff.PAUSED not in t.source["tags"]
@@ -347,6 +351,10 @@ def test_duplicate_binds_both_hr_verdicts_to_site_and_rechecks_before_removal(tr
     if fault == "ok":
         assert calls == expected * 3
         t.qb.delete_torrents.assert_called_once_with(ids=[t.tid], delete_file=False)
+        record = t.plugin.save_data.call_args.kwargs["value"]
+        assert record["created_target"] is False
+        assert record["source_added_at"] == t.source["added_on"]
+        assert record["target_added_at"] == t.target["addedDate"]
     else:
         t.qb.delete_torrents.assert_not_called()
         t.plugin.save_data.assert_not_called()
@@ -546,7 +554,8 @@ def _restart(t):
     t.plugin = object.__new__(torrenttransfer.TorrentTransfer)
     for option in ["_fromdownloader", "_todownloader", "_fromtorrentpath", "_frompath", "_topath",
                    "_local_root", "_includelabels", "_preview_only", "_autostart", "_deletesource",
-                   "_deleteduplicate", "_remainoldcat", "_torrent_tags", "service_info", "_require_hr"]:
+                   "_deleteduplicate", "_remainoldcat", "_remainoldtag", "_preserve_tag_names",
+                   "_torrent_tags", "service_info", "_require_hr"]:
         setattr(t.plugin, option, getattr(old, option))
     t.plugin._event = Event()
     t.plugin.save_data = Mock()
@@ -775,6 +784,99 @@ def test_hr_rechecked_before_pausing_and_transferred_only_on_confirmed_identity(
         t.qb.delete_torrents.assert_called_once_with(ids=[t.tid], delete_file=False)
     else:
         t.qb.delete_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ok", "legacy", "changed_filter", "target_removed", "retry", "timeout", "stop"])
+def test_only_confirmed_copies_go_to_hr_after_reload(transfer, monkeypatch, case):
+    t = transfer
+    t.plugin._require_hr = t.plugin._remainoldtag = True
+    t.source["tags"] = "已整理, PT, H&R, H&R待核验, 分类/国产剧, 自定义"
+    t.plugin._preserve_tag_names = "H&R，H&R待核验, 分类/国产剧, 自定义"
+    t.plugin._torrent_tags.append("自定义")
+    attempts = []
+
+    def hr(method, *args, copied_labels=()):
+        if method == "assessment":
+            if case == "stop" and t.target["status"] == 6 and not stopped:
+                stopped.append(True)
+                t.plugin._event.set()
+            return {"can_transfer": True}
+        assert method == "inherit_assessment"
+        assert args == ("qb", "tr", t.tid, t.source["added_on"], t.target["addedDate"])
+        assert t.source in t.qb.get_completed_torrents.return_value
+        assert t.target["status"] == 6
+        attempts.append(list(copied_labels))
+        if case == "timeout" and len(attempts) == 1:
+            raise TimeoutError()
+        return case != "retry" or len(attempts) > 1
+
+    stopped = []
+    monkeypatch.setattr(handoff, "_hr", hr)
+    t.target["status"] = 2
+    t.plugin.transfer()
+    assert not attempts
+    assert {"H&R", "H&R待核验", "分类/国产剧", "自定义"} <= set(t.target["labels"])
+    if case == "legacy":
+        t.target["labels"] = [s.rsplit("/", 1)[0] if s.startswith(handoff.MARK) else s
+                              for s in t.target["labels"]]
+    _restart(t)
+    t.target["status"] = 0
+    t.target["trackerStats"][0].update(lastAnnounceTime=1700000000, lastAnnounceSucceeded=True)
+    t.plugin.check_recheck()
+    assert not attempts and handoff.ANNOUNCE in t.target["labels"]
+    t.target["labels"].append("PT")  # 用户在归档端手动添加同名标签
+    expected = ["H&R", "H&R待核验"]
+    if case == "legacy":
+        expected = []
+    elif case == "changed_filter":
+        t.plugin._preserve_tag_names = ""
+        expected = []
+    elif case == "target_removed":
+        t.target["labels"].remove("H&R待核验")
+        expected = ["H&R"]
+    _restart(t)
+    t.target["trackerStats"][0]["lastAnnounceTime"] += 1
+    t.plugin.check_recheck()
+    if case == "stop":
+        assert stopped and not attempts
+        t.qb.delete_torrents.assert_not_called()
+        _restart(t)
+        t.plugin.check_recheck()
+    assert attempts == [expected]
+    if case in ("retry", "timeout"):
+        t.qb.delete_torrents.assert_not_called()
+        t.plugin.save_data.assert_not_called()
+        _restart(t)
+        t.plugin.check_recheck()
+        assert attempts == [expected, expected]
+    t.qb.delete_torrents.assert_called_once_with(ids=[t.tid], delete_file=False)
+    t.qb.stop_torrents.assert_called_once()
+    t.tr.start_torrents.assert_called_once()
+    assert "PT" in t.target["labels"]
+    assert not any(s.startswith(handoff.MARK) for s in t.target["labels"])
+
+
+def test_manual_or_configured_labels_never_grant_ownership(transfer, monkeypatch):
+    t = transfer
+    t.plugin._require_hr = True
+    t.plugin._remainoldtag = False
+    t.source["tags"] = "已整理, H&R"
+    t.plugin._torrent_tags.append("H&R")
+    claims = []
+
+    def hr(method, *args, copied_labels=()):
+        if method == "assessment":
+            return {"can_transfer": True}
+        assert method == "inherit_assessment"
+        claims.append(list(copied_labels))
+        return False
+
+    monkeypatch.setattr(handoff, "_hr", hr)
+    t.plugin.transfer()
+    assert claims == [[]]
+    assert "H&R" in t.target["labels"]
+    t.qb.delete_torrents.assert_not_called()
+    t.plugin.save_data.assert_not_called()
 
 
 def test_preexisting_paused_target_is_never_started(transfer):

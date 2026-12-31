@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 const { reactive } = createRequire(new URL('../../../plugins.v3/torrentcleanup/package.json', import.meta.url))('vue')
-import { reviewKindColor, announceColor, sharedReviewHash, duplicateError, reviewDraft, reviewSites, archiveError, reviewPreviewError, reviewSchedule, orphanDownloaders, setOrphanDownloader,
+import { reviewKindColor, announceColor, reportedSuccessWithWarning, sharedReviewHash, duplicateError, reviewDraft, reviewSites, archiveError, reviewPreviewError, reviewSchedule, orphanDownloaders, setOrphanDownloader,
   orphanHashes, orphanError, retirementSites, retirementError, taskDraft, conditionDraft, normalizeTask, canExecute, unwrap, errorText, tags } from '../../../plugins.v3/torrentcleanup/src/utils.js'
 
 test('标签支持组合分隔并保留全部匹配语义，旧任务转为相同约束', () => {
@@ -257,4 +257,12 @@ test('哈希仅在多端均有值且完全相同时合并展示', () => {
   assert.equal(sharedReviewHash([a, { ...a }]), a.hash)
   for (const ends of [[], [a], [a, {}], [a, { hash: a.hash + 'b' }], [{}, {}]])
     assert.equal(sharedReviewHash(ends), '')
+})
+
+test('成功位与任务警告或站点提示并存时保留两条证据', () => {
+  assert.ok(reportedSuccessWithWarning({announce:'成功', issue:{tracker:true}}))
+  assert.ok(reportedSuccessWithWarning({announce:'成功', announce_issues:['重复做种']}))
+  assert.equal(reportedSuccessWithWarning({announce:'成功', issue:{tracker:false}}), false)
+  assert.equal(reportedSuccessWithWarning({announce:'未确认成功', issue:{tracker:true}}), false)
+  assert.equal(reportedSuccessWithWarning({announce:'成功'}), false)
 })

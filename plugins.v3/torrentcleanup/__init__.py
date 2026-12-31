@@ -34,7 +34,7 @@ class TorrentCleanup(_PluginBase):
     plugin_name = "种子清理"
     plugin_desc = "按下载器和站点管理多套清理策略，支持预览、保种保护与失效复核。"
     plugin_icon = "delete.jpg"
-    plugin_version = "0.13.2"
+    plugin_version = "0.13.3"
     plugin_author = "seiun"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_label = "下载管理,做种"
@@ -442,7 +442,7 @@ class TorrentCleanup(_PluginBase):
             gateway = self._gateway()
             before = self.get_data(key) or {}
             if kind == 'patrol':
-                result = patrol(gateway, cfg, time.time(), lifecycle.is_set)
+                result = patrol(gateway, cfg, time.time(), lifecycle.is_set, read=self.get_data)
                 if cfg.orphan_downloader:
                     from .orphans import Orphans
                     Orphans(gateway, cfg, self.get_data, self.save_data, lifecycle.is_set).run(result, scheduled)
@@ -469,6 +469,7 @@ class TorrentCleanup(_PluginBase):
                     or result['total'] != before.get('total')):
                 self.save_data(key, result)
                 if scheduled and getattr(cfg, kind + '_notify'):
+                    updates = [item for item in updates if not item.get('informational')]
                     lines = [msg for msg in result['errors'] if msg not in before.get('errors', [])]
                     lines += [f"{r['kind']} · {r['name']} · {r['reason']}" for r in updates[:8]]
                     if len(updates) > 8:

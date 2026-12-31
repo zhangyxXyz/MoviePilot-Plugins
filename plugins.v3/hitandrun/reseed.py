@@ -59,13 +59,23 @@ def listing(body, adapter):
     return result
 
 
-def valid_round(rule, site, cache, ttl, now):
+def valid_round(rule, site, cache, ttl, now, *, allow_refreshing_passes=False):
+    cursor = cache.get("cursor")
+    # 历史转移核对可用仍在有效期内的上一完整轮。只允许本轮两类限制均已查完、仅余已达标页。
+    refreshing = False
+    if (allow_refreshing_passes and isinstance(cursor, list) and len(cursor) == 2
+            and cursor[0] == "passed" and type(cursor[1]) is int and cursor[1] > 0
+            and cache.get("single_negative") is True):
+        stamps = [finite(cache.get("completed_round"))]
+        for k in ("pending", "failed"):
+            stamps.extend(finite(cache.get(field, {}).get(k)) for field in ("negative_started", "negative_checked"))
+        refreshing = all(stamps) and stamps[0] < stamps[1] and stamps == sorted(stamps)
     if (not rule or rule.adapter != 'carpt' or rule.mode != 'prefer' or rule.detection != 'all'
             or not rule.account_id or not site.get('is_active') or not cache.get('tested')
             or cache.get('binding') != online.fingerprint(rule, site)
             or cache.get('adapter') != rule.adapter or cache.get('account_id') != rule.account_id
             or cache.get('error') or cache.get('login') or cache.get('resolutions')
-            or cache.get('cursor') != ['pending', 0] or not isinstance(cache.get('rows'), dict)
+            or (cursor != ['pending', 0] and not refreshing) or not isinstance(cache.get('rows'), dict)
             or set(cache.get('categories', [])) != set(online.CATEGORIES[rule.adapter][1])):
         return 0
     times = [finite(cache.get('completed_round'))] + [

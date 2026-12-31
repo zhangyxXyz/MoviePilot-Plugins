@@ -52,6 +52,8 @@ class Snapshot:
     started_at: float | None = None
     force_start: bool | None = None
     archive_verified: bool = False
+    tr_error: int | None = None
+    tr_error_text: str = ''
 
 
 def numeric(value):
@@ -191,6 +193,34 @@ class Gateway:
         result = f'https://{domain if domain.startswith("api.") else "api." + domain}/api'
         self._api_bases[site_id] = result
         return result
+
+    def matches_download(self, row):
+        """仅查本机 SDK 的同哈希下载记录，排除同名、跨站和删后重加的历史。"""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from app.sdk.queries import list_download_history
+
+        task = row.torrent
+        if len(task.site_ids) != 1 or not row.added_at:
+            return False
+        site = self.sites.get(next(iter(task.site_ids)), {}).get('name')
+        if not site:
+            return False
+        result = list_download_history(filters={'download_hash': task.hash.lower()})
+        for entry in result.items:
+            if (entry.downloader != task.downloader or entry.torrent_site != site
+                    or (entry.download_hash or '').lower() != task.hash.lower()):
+                continue
+            try:
+                when = datetime.fromisoformat(entry.date or '')
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=ZoneInfo(str(settings.TZ)))
+                # 下载器创建任务与宿主落历史记录存在秒级差异。
+                if abs(when.timestamp() - row.added_at) <= 300:
+                    return True
+            except (ValueError, TypeError, OverflowError):
+                continue
+        return False
 
     def history_candidates(self, site_id, torrent_hash):
         """分页读取有限下载历史，只采纳精确 Hash 记录中的同源详情链接。"""
@@ -446,6 +476,7 @@ class Gateway:
                 temporary=str(item.get('download_path') or '') if qb else '',
                 content_path=str(item.get('content_path') or '') if qb else '',
                 category=str(item.get('category') or ''), managed=bool(getattr(settings, 'TORRENT_TAG', '') and settings.TORRENT_TAG in tags),
+                tr_error=None if qb else item.get('error'), tr_error_text='' if qb else str(item.get('errorString') or ''),
                 error_message=error_message, has_error=(str(item.get('state', '')).lower() in {'error', 'missingfiles'} if qb else item.get('error', 0) != 0)))
         return result
 

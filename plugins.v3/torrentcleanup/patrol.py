@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from itertools import combinations
 
 from .hr_labels import protection, protection_tags
+from .patrol_issues import diagnostics
 
 
 CHECKING = {'checkingDL', 'checkingUP', 'checkingResumeData', 'moving', '1', '2'}
@@ -42,7 +43,41 @@ def announce(row):
     return ('成功', stamp) if stamp else ('工作中，时间未知', None)
 
 
-def patrol(gateway, config, now, stopped):
+def _shared_origins(read, names):
+    """复用 IYUU 成功记录格式，只提供展示线索，不向清理或交接授权。"""
+    if not read or not names:
+        return {}
+    from .orphans import origins
+    try:
+        history = read(plugin_id='IYUUAutoSeed')
+        return {name: origins(history, name) for name in names}
+    except Exception:
+        return {}
+
+
+def _shared_source(gateway, row, sources, counts):
+    task = row.torrent
+    name, h = key(row)
+    if not full_hash(h) or not task.sites_complete or len(task.site_ids) != 1:
+        return None, '跨站共享文件，哈希或站点身份不明确'
+    parents = sources.get(name, {}).get(h, set())
+    if len(parents) > 1 or h in parents:
+        return None, '跨站共享文件，IYUU 来源记录有冲突'
+    if parents and not row.managed:
+        parent, = parents
+        presence = '本轮仍有原种哈希' if counts[parent] else '本轮未见原种哈希，仍有其他任务共享文件'
+        return 'IYUU 共享', f'IYUU 历史辅种记录与下载器、哈希一致。{presence}。仅展示，不补标签'
+    try:
+        if not parents and gateway.matches_download(row):
+            return 'MoviePilot 共享', '下载历史与下载器、站点、哈希及加入时间匹配。当前复用已有文件'
+    except Exception:
+        return None, '跨站共享文件，无法核对 MoviePilot 下载记录'
+    if parents:
+        return None, '跨站共享文件，既有 MoviePilot 托管标签也有 IYUU 历史记录'
+    return None, '跨站共享文件，本机累计下载为零，未匹配到可核实的来源记录'
+
+
+def patrol(gateway, config, now, stopped, *, read=None):
     """先读取三端列表，只有重复、暂停、错误或可能复用的任务才展开文件。"""
     rows, errors = {}, set()
     if not config.downloaders or not (config.all_sites or config.site_ids):
@@ -105,17 +140,20 @@ def patrol(gateway, config, now, stopped):
         checks[k] = {
             'downloader': k[0], 'hash': k[1], 'id': row.task_id, 'added_at': row.added_at,
             'state': STATES.get(row.client_state, row.client_state),
+            **diagnostics(row),
             'announce': result, 'announce_at': stamp, 'files': manifest.describe(),
             'hr': protection(row, config.use_hr, protection_labels) or '无已知考核限制',
         }
     items = []
 
-    def add(kind, keys, reason, site_ids=None):
+    def add(kind, keys, reason, site_ids=None, *, informational=False):
         row = detailed[keys[0]]
         sites = sorted(row.torrent.site_ids if site_ids is None else site_ids)
         items.append({'key': f'{kind}:{sites}:' + '|'.join(n + ':' + h for n, h in keys),
                       'kind': kind, 'name': row.torrent.name, 'site_ids': sites,
                       'reason': reason, 'ends': [checks[k] for k in keys]})
+        if informational:
+            items[-1]['informational'] = True
 
     for (sid, _), holders in sorted(same.items()):
         for pair in combinations(holders, 2):
@@ -127,16 +165,30 @@ def patrol(gateway, config, now, stopped):
             if (first.sites_complete and second.sites_complete and first.site_ids and second.site_ids
                     and first.site_ids.isdisjoint(second.site_ids)):
                 shared.update([a, b])
+    sources = _shared_origins(read, {name for name, _ in shared})
     for k, manifest in details.items():
+        if stopped():
+            raise InterruptedError()
         row = detailed[k]
         t = row.torrent
         if not t.sites_complete or not t.site_ids or not full_hash(t.hash):
             add('归属待核验', [k], '完整哈希或站点身份不明确，不判断重复')
         if (k in shared and '辅种' not in t.tags and row.downloaded == 0 and
                 not t.tags.intersection({'刷流', '转移做种'})):
-            add('来源待核实', [k], '发现跨站共用文件且无下载记录，保留任务，不自动补标签')
-        if row.client_state in MISSING or row.has_error:
-            add('下载器异常', [k], '检查临时文件、目录挂载与站点回报，保留下载数据')
+            kind, reason = _shared_source(gateway, row, sources, counts)
+            add(kind or '来源待核实', [k], reason, informational=bool(kind))
+            # 来源证据与当前健康度独立。已识别的记录可折叠，异常仍须直接可见。
+            check = checks[k]
+            if not check.get('issue') and (check.get('announce_issues') or check['announce'] not in {'成功', '工作中，时间未知'}):
+                note = '、'.join(check.get('announce_issues', [])) or check['announce']
+                add('上报待核验', [k], f"{kind or '跨站共享'} · {k[0]} · Tracker {note}。请核对最近上报")
+            if (kind and not row.has_error and row.client_state not in STOPPED
+                    and (not t.completed or not t.healthy or not manifest.mapped or not manifest.selected_complete
+                         or manifest.temporary or manifest.pieces is False or len(manifest.wanted) != manifest.count)):
+                add('共享文件待核验', [k], f'{kind} · 任务、选集或文件状态不完整，请核对下载器')
+
+        if issue := checks[k].get('issue'):
+            add('下载器异常', [k], f"{k[0]} · {issue['source']} · {issue['reason']}")
         if row.client_state not in STOPPED:
             if (k[0] == config.archive_target and t.completed and row.client_state in {'5', '6'}
                     and (not manifest.mapped or not manifest.selected_complete)):
@@ -160,7 +212,8 @@ def patrol(gateway, config, now, stopped):
 def signature(item):
     """时间戳随上报更新，单独的时间变化不触发重复通知。"""
     return [item['kind'], item['reason'], item.get('due'), item.get('bytes'),
-            [[end['state'], end['announce'], end['files'], end['hr']] for end in item.get('ends', [])]]
+            [[end['state'], end['announce'], end['files'], end['hr'], end.get('issue'), end.get('announce_issues')]
+             for end in item.get('ends', [])]]
 
 
 def changed(before, result):

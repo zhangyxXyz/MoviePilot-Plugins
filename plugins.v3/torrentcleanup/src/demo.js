@@ -18,9 +18,18 @@ const state = {
         files:'已选 1/1 个文件 · 分块齐全 · 文件齐全', hr:'无已知考核限制'},
     ],
   }, {
+    key:'shared', kind:'IYUU 共享', informational:true, name:'示例历史共享', site_ids:[4],
+    reason:'IYUU 历史辅种记录与下载器、哈希一致。本轮仍有原种哈希。仅展示，不补标签',
+    ends:[{downloader:'Transmission', state:'做种中', hash:'9'.repeat(40), announce:'成功', files:'文件齐全', hr:'待核验'}],
+  }, {
     key:'origin', kind:'来源待核实', name:'跨站示例.S01E01.2160p.WEB-DL.HEVC.DDP5.1.Dual.Audio', site_ids:[4], reason:'发现跨站共用文件且无下载记录',
     ends:[{downloader:'qBittorrent', state:'上传中', hash:'d'.repeat(40), announce:'成功', announce_at:Date.now()/1000-42,
       files:'已选 3/3 个文件 · 分块齐全 · 文件齐全', hr:'无已知考核限制'}],
+  }, {
+    key:'warn', kind:'下载器异常', name:'示例上报冲突', site_ids:[3], reason:'Transmission · Tracker 警告（1） · 站点提示同一种子重复做种。请核对其他客户端及站点尚未过期的连接',
+    ends:[{downloader:'Transmission', id:279, state:'做种中', hash:'f'.repeat(40), announce:'成功', announce_at:Date.now()/1000-90,
+      issue:{source:'Tracker 警告（1）', category:'重复做种', reason:'站点提示同一种子重复做种。请核对其他客户端及站点尚未过期的连接', tracker:true},
+      announce_issues:['重复做种'], files:'已选 1/1 个文件 · 文件齐全', hr:'待核验'}],
   }, {
     key:'error', kind:'下载器异常', name:'示例目录待检查', site_ids:[4], reason:'检查临时文件、目录挂载与站点回报，保留下载数据',
     ends:[{downloader:'qBittorrent', state:'报缺文件', hash:'e'.repeat(64), announce:'待核验',

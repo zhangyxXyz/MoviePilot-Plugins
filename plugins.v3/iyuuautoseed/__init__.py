@@ -80,7 +80,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "3.1.0"
+    plugin_version = "3.1.1"
     # 插件作者
     plugin_author = "seiun, jxxghp, CKun"
     # 作者主页
@@ -1895,10 +1895,16 @@ class IYUUAutoSeed(_PluginBase):
                 logger.warning("IYUU 接口异常，剩余下载器本轮跳过 ...")
                 break
             downloader = service.name
-            downloader_obj = service.instance
             logger.info(f"开始扫描下载器 {downloader} ...")
-            # 获取下载器中已完成的种子
-            torrents = downloader_obj.get_completed_torrents()
+            if service.type == "transmission":
+                # TR 的“做种中”包括只选了几集的整包。一次读取整种数据，避免逐任务拉文件列表。
+                try:
+                    torrents = [t for t in self.__verified_rows(service, None) if t.get("status") in (5, 6)]
+                except Exception as exc:
+                    logger.warning(f"{downloader} 暂时无法核对整种进度（{type(exc).__name__}），本轮跳过该下载器")
+                    continue
+            else:
+                torrents = service.instance.get_completed_torrents()
             if torrents:
                 logger.info(f"下载器 {downloader} 已完成种子数：{len(torrents)}")
             else:
@@ -1914,6 +1920,9 @@ class IYUUAutoSeed(_PluginBase):
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
                 completed_hashes_downloader.add(hash_str)
+                if service.type == "transmission" and not self.__tr_complete(torrent):
+                    self.__skip("Transmission 原种只选了部分文件或尚未完整校验")
+                    continue
                 # 记录种子名称，站点 API 按标题换取下载凭证时使用
                 torrent_name = self.__get_torrent_name(torrent=torrent, dl_type=service.type)
                 if hash_str and torrent_name:
@@ -2134,8 +2143,16 @@ class IYUUAutoSeed(_PluginBase):
             return None if error else rows
         # 宿主默认的 TR 清单没有已校验字节数，选集完成率不能证明整种完整。
         return service.instance.trc.get_torrents(ids=ids, arguments=[
-            "id", "hashString", "labels", "status", "addedDate", "downloadDir", "percentDone",
+            "id", "hashString", "name", "labels", "status", "addedDate", "downloadDir", "percentDone",
             "totalSize", "sizeWhenDone", "leftUntilDone", "haveValid", "haveUnchecked", "error"])
+
+    @staticmethod
+    def __tr_complete(row):
+        """只允许已选字节、已验证字节均覆盖整个种子的任务。"""
+        size = row.get("totalSize")
+        return (type(size) is int and size > 0
+                and row.get("sizeWhenDone") == row.get("haveValid") == size
+                and row.get("leftUntilDone") == row.get("haveUnchecked") == 0)
 
     def check_recheck_service(self, service: ServiceInfo):
         """只对本次添加身份和标签均匹配的任务操作，不凭历史哈希接管手动暂停。"""

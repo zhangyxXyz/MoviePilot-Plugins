@@ -4,7 +4,7 @@ import time
 
 from . import file_guard as guard
 from .hr_labels import protection, protection_tags
-from .patrol import full_hash, selected
+from .patrol import STOPPED, full_hash, selected
 
 MIN_GAP = 60
 LEGACY_KEY = 'orphan_legacy_bindings'
@@ -42,22 +42,49 @@ def verified_site(checks):
     return PluginManager().run_plugin_method('HitAndRun', 'tracker_site', sorted({t['host'] for t in checks}))
 
 
+def check_trackers(checks, sid):
+    """所有 Tracker 都须上报成功、人数明确为零，并且助手确认同一站点。"""
+    if not checks:
+        raise Hold('没有可核验的 Tracker 上报记录')
+    if any(x.get('success') is not True for x in checks):
+        raise Hold('尚未确认所有 Tracker 上报成功')
+    counts = [x.get('leeches') for x in checks]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise Hold('Tracker 已上报，但下载人数未知')
+    if max(counts) > 0:
+        # 多个 Tracker 可能返回相同的下载者，人数不能相加。
+        raise Hold(f'Tracker 显示仍有 {max(counts)} 名下载者，暂不回收')
+    try:
+        confirmed = verified_site(checks)
+    except Exception:
+        raise Hold('读取 H&R 助手的站点识别结果失败') from None
+    if type(confirmed) is not int:
+        raise Hold('H&R 助手尚未确认站点，等待助手扫描后再核对 Tracker 映射')
+    if confirmed != sid:
+        raise Hold(f'站点识别不一致，种子清理识别为 #{sid}，H&R 助手识别为 #{confirmed}')
+
+
 def quiet(t, now, hours, min_retention_hours):
-    if (t.get('state') not in {'queuedUP', 'stalledUP'} or t.get('force_start') is not False
-            or any(type(t.get(k)) is not int or t[k] != 0 for k in
-                   ('num_leechs', 'num_seeds', 'num_incomplete', 'upspeed', 'dlspeed', 'downloaded', 'amount_left'))
-            or any(type(t.get(k)) is not int or t[k] < 0 for k in
+    if t.get('state') not in {'queuedUP', 'stalledUP'} or t.get('force_start') is not False:
+        raise Hold('仅回收未强制启动且处于排队或等待上传的辅种')
+    if any(type(t.get(k)) is not int or t[k] != 0 for k in ('num_leechs', 'num_seeds', 'num_incomplete')):
+        raise Hold('下载器仍有连接、下载需求或人数未知')
+    if any(type(t.get(k)) is not int or t[k] != 0 for k in ('upspeed', 'dlspeed')):
+        raise Hold('下载器仍在传输或速度未知')
+    if any(type(t.get(k)) is not int or t[k] != 0 for k in ('downloaded', 'amount_left')):
+        raise Hold('未确认辅种已完成且累计下载为零')
+    if (any(type(t.get(k)) is not int or t[k] < 0 for k in
                    ('last_activity', 'added_on', 'completion_on', 'uploaded', 'completed', 'total_size'))
             or not 0 < t['added_on'] <= now or not 0 < t['completion_on'] <= now
             or not 0 < t['last_activity'] <= now
             or t['total_size'] <= 0 or t['total_size'] != t['completed'] or t.get('progress') != 1):
-        raise Hold('暂停、仍有活动或并非完整复用的辅种')
+        raise Hold('时间、流量或文件大小记录不完整，无法确认完整复用')
     if now - max(t['added_on'], t['completion_on']) < min_retention_hours * 3600:
         raise Hold(f'从加入或完成的较晚时间算起，尚未达到最短保留时长 {min_retention_hours} 小时')
     if t['completion_on'] < t['added_on']:
         raise Hold('完成时间早于加入时间，保留任务待核验')
     if now - max(t['completion_on'], t['last_activity']) < hours * 3600:
-        raise Hold('尚未达到连续闲置时间')
+        raise Hold(f'连续闲置还未满 {hours} 小时')
 
 
 class Orphans:
@@ -103,11 +130,11 @@ class Orphans:
                 names[h.lower()].add(name)
         return refs, owners, names
 
-    def inspect(self, h, main, snapshot, now):
+    def inspect(self, h, main, snapshot, now, *, report_sites=None):
         refs, owners, names = snapshot
         if names.get(h) != {self.name} or main in names:
             raise Hold('主种仍在或同一辅种有多个持有者')
-        row, item, checks = self.check_task(h, main, now)
+        row, item, checks = self.check_task(h, main, now, report_sites=report_sites)
         client = self.service.instance.qbc
         mappings = [(m.target, m.source) for m in self.cfg.mappings if m.downloader == self.name]
         mappings = mappings or self.service.config.path_mapping
@@ -129,26 +156,30 @@ class Orphans:
             raise Hold('文件清单不完整')
         return row, self.proof(row, item, checks, main, files)
 
-    def check_task(self, h, main, now):
+    def check_task(self, h, main, now, *, report_sites=None):
         if self.gateway.service(self.name).instance.qbc is not self.service.instance.qbc:
             raise Hold('下载器连接已变化')
         row, = self.gateway.snapshot(self.name, hashes=[h])
         torrent = row.torrent
         legacy = h in self.legacy and torrent.tags == {'已整理'}
-        if (torrent.hash != h or torrent.downloader != self.name or not selected(self.cfg, torrent)
-                or not torrent.completed or not torrent.healthy or not torrent.sites_complete
-                or len(torrent.site_ids) != 1 or not (legacy or {'辅种'} <= torrent.tags <= {'辅种', '已整理'})):
-            raise Hold('标签、选集或站点归属不符合范围')
+        if torrent.hash != h or torrent.downloader != self.name:
+            raise Hold('下载器或任务身份发生变化')
+        if not torrent.sites_complete or len(torrent.site_ids) != 1 or not selected(self.cfg, torrent):
+            raise Hold('未确认唯一的巡检范围内站点')
         sid, = torrent.site_ids
+        # 只回填本次报告，回收和复核仍各自读取现场数据。
+        if report_sites is not None:
+            report_sites.append(sid)
+        if not (legacy or {'辅种'} <= torrent.tags <= {'辅种', '已整理'}):
+            raise Hold('辅种标签不符合回收范围')
+        if row.client_state in STOPPED:
+            raise Hold('任务已暂停，保留任务和文件')
+        if not torrent.completed or not torrent.healthy:
+            raise Hold('任务未完成或下载器状态异常')
         if not self.gateway.sites.get(sid, {}).get('is_active'):
             raise Hold('站点未启用')
         checks = row.trackers.get(sid)
-        if not checks or any(x['success'] is not True or type(x.get('leeches')) is not int
-                             or x['leeches'] != 0 for x in checks):
-            raise Hold('Tracker 未正常上报或仍有下载需求')
-        confirmed = verified_site(checks)
-        if type(confirmed) is not int or confirmed != sid:
-            raise Hold('清理与助手识别到的站点不一致或助手未就绪')
+        check_trackers(checks, sid)
         client = self.service.instance.qbc
         item, = client.torrents_info(torrent_hashes=h)
         quiet(item, now, self.cfg.orphan_hours, self.cfg.orphan_min_retention_hours)
@@ -250,8 +281,7 @@ class Orphans:
                               hash=h, name=t['name'], site_ids=[], bytes=t['total_size'])
                 result['items'].append(report)
                 try:
-                    row, proof = self.inspect(h, main, snapshot, now)
-                    report['site_ids'] = sorted(row.torrent.site_ids)
+                    _, proof = self.inspect(h, main, snapshot, now, report_sites=report['site_ids'])
                     old = prior.get(h, {})
                     if not automatic:
                         report['reason'] = '预览通过，手动检查不会退出任务或删除文件'

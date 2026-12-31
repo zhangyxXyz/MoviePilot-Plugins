@@ -216,8 +216,9 @@ export function reviewKindColor(kind) {
     case '重复持有': return 'primary'
     case '来源待核实': case '归属待核验': case '观察中': case '宽限期': return 'info'
     case '下载器异常': return 'error'
+    case '上报待核验': case '共享文件待核验':
     case '缺块或选集': case '分块待核验': case '归档文件待核验': case '文件待核验': return 'warning'
-    case '完整但暂停': return 'blue-grey'
+    case 'IYUU 共享': case 'MoviePilot 共享': case '完整但暂停': return 'blue-grey'
     case '遗留辅种': return 'secondary'
     case '已交接辅种': case '已回收遗留辅种': case '已退种': return 'success'
     default: return undefined
@@ -230,6 +231,11 @@ export function announceColor(status) {
   if (status === '部分未成功' || status === '未确认成功') return 'warning'
   if (status === '工作中，时间未知') return 'info'
   return undefined
+}
+
+// Transmission 的成功位可能与站点附带的警告同时出现，不能显示为无条件通过。
+export function reportedSuccessWithWarning(end) {
+  return end.announce === '成功' && (!!end.announce_issues?.length || end.issue?.tracker === true)
 }
 
 export function sharedReviewHash(ends) {

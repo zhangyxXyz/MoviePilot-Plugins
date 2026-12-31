@@ -148,9 +148,23 @@ def plan(row, task, cfg, record, gateway, caches, now, *, origin=None):
             restrictions[k] = dict(id=entry["id"], status=entry["status"], account_id=rule.account_id)
         elif entry.get("status") in POSITIVE and not record.get("identity_conflict"):
             restrictions.pop(k, None)
+    # 经本人核实的历史做种时长只用于原归档的本地时长判断。仍由 evaluate 优先处理站点限制。
+    proof = record.get("transfer_source", {})
+    seconds = finite(proof.get("site_seconds"))
+    if seconds and proof.get("manual_release") and proof.get("legacy") and len(ids) == 1:
+        sid, = ids
+        rule = gateway.policies.get(sid)
+        if (rule and rule.mode == "prefer" and rule.adapter == "carpt" and row["completed"]
+                and row["sites_complete"] and row["site_ids"] == [sid] and not record.get("identity_conflict")
+                and record.get("hash") == row["hash"] and record.get("added_at") == row.get("added_at")
+                and record.get("downloader") == task.downloader
+                and proof.get("tid") == record.get("torrent_ids", {}).get(str(sid))
+                and proof.get("binding") == fingerprint(rule, sites.get(sid, {}))):
+            row = dict(row, seed_seconds=max(seconds, finite(row.get("seed_seconds")) or 0))
     result = evaluate(row, gateway.policies, record, task, cfg, online, now)
     # 清理要有本次个人记录或明确的免考证据。本地时长、继承结论和暂停许可都不能代替。
-    if not result["exempt"] and len(ids) == 1 and (result["can_transfer"] or result["can_pause"]):
+    if (not result["exempt"] and not record.get("transfer_source", {}).get("legacy")
+            and len(ids) == 1 and (result["can_transfer"] or result["can_pause"])):
         site_id, = ids
         policy = gateway.policies.get(site_id)
         answer = online.get(site_id, {})

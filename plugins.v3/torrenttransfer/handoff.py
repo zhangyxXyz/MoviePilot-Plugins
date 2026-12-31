@@ -239,6 +239,10 @@ def _fingerprint(*values):
     return sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
 
 
+def _phase_label(key, proof, start=0, baseline=0):
+    return f"{MARK}{key}/{start}/{baseline}" + (f"/{proof}" if proof else "")
+
+
 def _marker(labels):
     marks = [label for label in labels if label.startswith(MARK)]
     phases = PHASES.intersection(labels)
@@ -247,18 +251,21 @@ def _marker(labels):
     if len(marks) != 1 or len(phases) != 1:
         raise SelectionError("临时标签不完整，等待人工核对")
     try:
-        _, key, stamp, baseline = marks[0].split("/")
+        _, key, stamp, baseline, *extra = marks[0].split("/")
+        if extra and (len(extra) != 1 or not re.fullmatch(r"[0-9a-f]{24}", extra[0])):
+            raise ValueError
         start, old = int(stamp), int(baseline)
         if not key or min(start, old) < 0 or (start > 0) != (ANNOUNCE in phases):
             raise ValueError
-        return key, start, old
+        # 旧标记没有复制凭据，仍可按原流程交接，但不能据此认领目标标签。
+        return key, start, old, extra[0] if extra else ""
     except (TypeError, ValueError):
         raise SelectionError("临时标签身份不完整") from None
 
 
-def _hr(method, *args):
+def _hr(method, *args, **kwargs):
     from app.sdk.plugin import PluginManager
-    return PluginManager().run_plugin_method("HitAndRun", method, *args)
+    return PluginManager().run_plugin_method("HitAndRun", method, *args, **kwargs)
 
 
 def _source_index(rows):
@@ -307,6 +314,29 @@ class Handoff:
                 raise SelectionError("等待考核或有效站点结论")
         elif tags & {"H&R", "H&R待核验"} or not tags & _tag(self.p._exempt_tags):
             raise SelectionError("缺少明确免考标签或仍然受保护")
+
+    def copied_labels(self, item):
+        """只核实本次新建时来自源端的标签。归属由 H&R 助手按源端记录判断。"""
+        labels = set(self.p.source_labels(item, "qbittorrent"))
+        labels.difference_update(self.p._torrent_tags)
+        labels.difference_update(PHASES | {PAUSED, REVIEW, literal.LABEL})
+        if self.p._remainoldcat:
+            labels.discard("分类/" + (item.get("category") or "").strip())
+        return sorted(s for s in labels if not s.startswith((MARK, TRIAL)))
+
+    def inherit(self, source, row):
+        key, _, _, proof = _marker(row.get("labels"))
+        copied = self.copied_labels(source)
+        # 交接中途可能重载并修改了保留标签的配置。不能用新配置推断旧目标的归属。
+        evidence = {}
+        if proof and proof == _fingerprint(key, copied):
+            confirmed = set(copied).intersection(row.get("labels"))
+            if confirmed:
+                evidence["copied_labels"] = sorted(confirmed)
+        self.live()
+        if _hr("inherit_assessment", self.source.name, self.target.name, source["hash"],
+               source["added_on"], row.get("addedDate"), **evidence) is not True:
+            raise SelectionError("目标考核继承待确认，保留源任务")
 
     def historical(self, item):
         return (item["hash"] in self.history and self.p._added_after > 0
@@ -470,9 +500,8 @@ class Handoff:
             return "达到本批上限，等待下一轮"
         if not duplicate:
             source = self.refresh(tid, expected, paused=True)
-            if self.p._require_hr and _hr("inherit_assessment", self.source.name, self.target.name, tid,
-                                          source["added_on"], row.get("addedDate")) is not True:
-                raise SelectionError("目标考核继承待确认，保留源任务")
+            if self.p._require_hr:
+                self.inherit(source, row)
         # 上报通过后，在移除前重新确认身份、最新状态、标签和完整性。
         current = self.target_row(tid)
         if (current.get("addedDate") != row.get("addedDate")
@@ -503,12 +532,13 @@ class Handoff:
         if trial:
             self.p._history_pending.discard(tid)
         self.p._duplicates.pop(tid, None)
-        self.p.record_handoff(self.source, self.target, tid, tid)
+        self.p.record_handoff(self.source, self.target, tid, tid, created_target=not duplicate,
+                              source_added_at=source["added_on"], target_added_at=current.get("addedDate"))
         return "上报成功，已移除源任务，保留数据" if self.p._deletesource else "上报成功，源端保留暂停任务"
 
     def report(self, expected, row):
         tid = row.get("hashString")
-        key, started, old = _marker(row.get("labels"))
+        key, started, old, _ = _marker(row.get("labels"))
         if key != expected[0] or not started:
             raise SelectionError("交接标签与当前来源不一致")
         if (row.get("status") not in (5, 6) or row.get("error") != 0
@@ -567,13 +597,13 @@ class Handoff:
         if (state[3] == "sent" or not self.verified(current, expected, (0,))
                 or current.get("haveValid") != sum(size for size, _ in selection.values())):
             raise SelectionError("原名文件尚未完整校验，保留源任务")
-        self.label_target(current, {VERIFY, f"{MARK}{key}/0/0"})
+        self.label_target(current, {VERIFY, _phase_label(key, _marker(current.get("labels"))[3])})
         self.p._path_repairs.pop(tid, None)
         return self.handover(self.target_row(tid), expected)
 
     def handover(self, row, expected):
         tid = row.get("hashString")
-        key, started, _ = _marker(row.get("labels"))
+        key, started, _, proof = _marker(row.get("labels"))
         if key != expected[0]:
             raise SelectionError("来源、文件或选集变化，等待人工核对")
         if literal.LABEL in row.get("labels") or tid in self.p._path_repairs:
@@ -617,11 +647,11 @@ class Handoff:
             self.assess(paused)
         except SelectionError:
             return self.rollback(row, expected)
-        if (_marker(row.get("labels")) != (key, 0, 0) or row.get("error") != 0
+        if (_marker(row.get("labels")) != (key, 0, 0, proof) or row.get("error") != 0
                 or not self.verified(row, expected, (0,))):
             raise SelectionError("暂停源端后目标状态变化，暂缓交接")
         # 先落下本次上报时间界线，再启动。最窄的崩溃窗口会走停机回读及安全恢复。
-        marker = f"{MARK}{key}/{int(time())}/{_tracker_time(row)}"
+        marker = _phase_label(key, proof, int(time()), _tracker_time(row))
         self.label_target(row, {ANNOUNCE, marker})
         self.live()
         try:
@@ -908,13 +938,16 @@ class Handoff:
         self.live()
         self.budget -= 1
         self.p._pending.add(tid)
-        marker = f"{MARK}{key}/0/0"
+        copied = self.copied_labels(source) if self.p._require_hr else []
+        proof = _fingerprint(key, copied) if copied else ""
+        marker = _phase_label(key, proof)
         markers = [VERIFY, marker] + ([literal.LABEL] if paths else [])
-        added = self.p.add_paused(self.target, content, directory, item, unwanted, markers)
+        added = self.p.add_paused(self.target, content, directory, source, unwanted, markers)
         if added != tid:
             raise SelectionError("添加结果不确定，待回读核对")
         target = self.target_row(tid)
-        if _marker(target.get("labels")) != (key, 0, 0):
+        if (_marker(target.get("labels")) != (key, 0, 0, proof)
+                or not set(copied).issubset(target.get("labels"))):
             raise SelectionError("未确认本次新建，禁止接管")
         if paths:
             if literal.LABEL not in target.get("labels"):

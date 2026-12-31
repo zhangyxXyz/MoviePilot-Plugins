@@ -255,3 +255,53 @@ def test_scheduler_gate(scene, enabled, scheduled, action):
     assert plugin._runtime['review_patrol']['status']==('idle' if enabled else 'stopped')
     if action:
         assert scene.db['review_patrol']['items'][0]['kind']=='已交接辅种'
+
+
+@pytest.mark.parametrize('code,message,category', [
+    (1, 'You cannot seed the same torrent in more than one client', '重复做种'),
+    (2, 'Tracker HTTP response 0 (No Response)', '无响应'),
+    (2, 'Tracker did not respond', '无响应'),
+    (2, 'Request timed out', '上报超时'),
+    (2, 'Tracker HTTP response 503 (Service Unavailable)', 'HTTP 错误'),
+    (2, 'Inactive for over 15 days; please re-download the torrent.', '长期未活动'),
+    (2, 'New unknown error', '站点提示'),
+    (3, 'No space left on device', '磁盘已满'),
+    (3, 'Permission denied', '目录权限'),
+])
+def test_patrol_keeps_task_warning_separate_from_success(scene, code, message, category):
+    s = scene
+    private = ' https://secret.test/abc?passkey=hidden Cookie=token /private/file 192.0.2.1'
+    s.archive.update(error=code, errorString=message + private)
+    rows = s.run(False)
+    item, = [r for r in rows if r['kind'] == '下载器异常']
+    end, = item['ends']
+    assert category == end['issue']['category']
+    assert end['issue']['tracker'] == (code != 3)
+    assert end['issue']['reason'] in item['reason'] and 'TR ·' in item['reason']
+    assert end['announce'] == '成功' and 'announce_issues' not in end
+    assert end in next(r for r in rows if r['kind'] == '重复持有')['ends']
+    assert all(text not in str(rows) for text in ('secret.test', 'passkey', 'Cookie', '/private', '192.0.2.1'))
+    assert not s.actions and not s.db
+
+
+def test_empty_tr_warning_uses_explicit_report_even_with_success_flag(scene):
+    s = scene
+    s.archive.update(error=1, errorString='')
+    s.trk.update(lastAnnounceResult='You cannot seed the same torrent in two clients. token=private')
+    rows = s.run(False)
+    item, = [r for r in rows if r['kind'] == '下载器异常']
+    end, = item['ends']
+    assert end['issue']['category'] == '重复做种' and end['announce'] == '成功'
+    assert end['announce_issues'] == ['重复做种'] and 'private' not in str(rows)
+
+
+def test_qb_missing_files_is_independent_of_tracker(scene):
+    s = scene
+    s.source.update(state='missingFiles')
+    s.qbtrk.update(status=4, msg='Tracker did not respond. token=private')
+    rows = s.run(False)
+    item, = [r for r in rows if r['kind'] == '下载器异常']
+    end, = item['ends']
+    assert end['issue']['category'] == '文件缺失'
+    assert end['announce_issues'] == ['无响应'] and 'private' not in str(rows)
+    assert end['announce'] == '未确认成功'

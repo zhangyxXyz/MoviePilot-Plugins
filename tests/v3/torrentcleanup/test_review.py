@@ -522,3 +522,93 @@ def test_archive_corrupt_upgrade_records_still_warn_and_never_delete(scene, inva
     result = scene.run(True)
     assert result['errors'] and '格式' in result['errors'][0]
     assert not scene.actions and scene.old.is_file() and scene.new.is_file()
+
+
+def test_patrol_diagnostic_change_skips_timestamps_and_raw_message_noise():
+    row = sample()
+    row.has_error, row.tr_error = True, 2
+    row.tr_error_text = 'Tracker did not respond'
+    track = row.trackers[2][0]
+    track.update(success=False, timed_out=True, message='No response')
+    gw = SimpleNamespace(snapshot=lambda *a, **kw: [row], inspect=lambda *a, **kw: Manifest())
+    cfg = ReviewSettings(downloaders=['TR'], all_sites=True)
+
+    def scan():
+        return patrol(gw, cfg, 100000, lambda: False)
+
+    first = scan()
+    issue = first['items'][0]['ends'][0]
+    assert issue['issue']['category'] == '无响应' and set(issue['announce_issues']) == {'上报超时', '无响应'}
+    track.update(time=99002, message='No response (token=hidden)')
+    assert not changed(first, scan())
+    row.tr_error_text = 'Connection refused'
+    assert len(changed(first, scan())) == 1
+    issue.pop('issue')
+    issue.pop('announce_issues')
+    assert len(changed(first, scan())) == 1
+
+
+@pytest.mark.parametrize('case,kind', [
+    ('parent', 'IYUU 共享'), ('sibling', 'IYUU 共享'), ('mp', 'MoviePilot 共享'),
+    ('other_client', '来源待核实'), ('multiple_sources', '来源待核实'), ('no_proof', '来源待核实'),
+    ('stopped', 'IYUU 共享'), ('failed', 'IYUU 共享'), ('partial', 'IYUU 共享'),
+    ('managed_conflict', '来源待核实'), ('unavailable', '来源待核实'),
+])
+def test_shared_zero_bytes_needs_history_not_labels(case, kind):
+    main = sample('Flow', 'a'*40, state='stalledUP', tags=('刷流',))
+    other = sample('Flow', 'b'*40, state='stalledUP', sid=3, tags=('已整理',))
+    main.content_path = other.content_path = '/downloads/shared'
+    other.downloaded = 0
+    other.managed = case in {'managed_conflict', 'mp'}
+    history = [SimpleNamespace(key='a'*40, value=[dict(downloader='Flow', torrents=['b'*40])])]
+    if case == 'sibling':
+        history[0].key = 'c'*40
+    if case == 'multiple_sources':
+        history.append(SimpleNamespace(key='c'*40, value=history[0].value))
+    if case == 'other_client':
+        history[0].value[0]['downloader'] = 'TR'
+    if case in ('mp', 'no_proof', 'unavailable'):
+        history.clear()
+    if case == 'stopped':
+        other.client_state = 'stoppedUP'
+    if case == 'failed':
+        other.trackers[3][0]['success'] = False
+    report = Manifest(files={'a': (1, 2)}, wanted={'a'}, mapped=True, selected_complete=True,
+                      count=2 if case == 'partial' else 1)
+
+    def matches(row):
+        if case == 'unavailable':
+            raise RuntimeError('no credentials here')
+        return case == 'mp'
+
+    gw = SimpleNamespace(snapshot=lambda *a, **kw: [main, other], inspect=lambda *a, **kw: report,
+                         matches_download=matches)
+    cfg = ReviewSettings(downloaders=['Flow'], all_sites=True)
+    result = patrol(gw, cfg, 100000, lambda: False, read=lambda plugin_id: history)
+    item = result['items'][0]
+    assert item['kind'] == kind and bool(item.get('informational')) == kind.endswith('共享')
+    assert other.torrent.tags == {'已整理'} and 'credentials' not in str(result)
+    extra = {'stopped': '分块待核验', 'failed': '上报待核验', 'partial': '共享文件待核验'}
+    if case in extra:
+        assert any(i['kind'] == extra[case] and not i.get('informational') for i in result['items'])
+    if case == 'sibling':
+        assert '未见原种哈希' in item['reason']
+    if case == 'parent':
+        assert '仍有原种哈希' in item['reason']
+
+
+@pytest.mark.parametrize('change', [{}, {'date': '2020-01-01 00:00:01'}, {'date': 'invalid'},
+                                    {'downloader': 'TR'}, {'torrent_site': '其他'}, {'download_hash': 'f'*40}])
+def test_mp_download_provenance_exact_and_near_added_time(monkeypatch, change):
+    import app.sdk.queries as sdk
+    from app.plugins.torrentcleanup.gateway import Gateway
+    gw = Gateway.__new__(Gateway)
+    gw.sites = {2: {'name': '示例站'}}
+    row = sample('Flow', 'c'*40)
+    row.added_at = 1794081599
+    record = dict(downloader='Flow', download_hash='c'*40, torrent_site='示例站', date='2026-11-08T04:00:03+08:00')
+    def query(filters):
+        assert filters == {'download_hash': 'c'*40}
+        return SimpleNamespace(items=[SimpleNamespace(**{**record, **change})])
+    monkeypatch.setattr(sdk, 'list_download_history', query)
+    assert gw.matches_download(row) == (not change)

@@ -30,7 +30,7 @@ class TorrentTransfer(_PluginBase):
     # 插件图标
     plugin_icon = "seed.png"
     # 插件版本
-    plugin_version = "3.1.5"
+    plugin_version = "3.1.6"
     # 插件作者
     plugin_author = "seiun, jxxghp"
     # 作者主页
@@ -761,13 +761,17 @@ class TorrentTransfer(_PluginBase):
             name.strip() for name in (value or "").replace("，", ",").split(",") if name.strip()
         ))
 
+    def source_labels(self, torrent: Any, source_type: str) -> List[str]:
+        """添加任务和核对标签来源使用同一份筛选规则。"""
+        if not self._remainoldtag:
+            return []
+        allowed = set(self.__split_tag_names(self._preserve_tag_names))
+        return [label for label in self.__get_label(torrent, source_type)
+                if label and (not allowed or label in allowed)]
+
     def __transfer_labels(self, torrent: Any, source_type: str, category_label: bool) -> List[str]:
         """筛选原标签后合并转移标签；TR 的分类映射独立于原标签开关。"""
-        labels = []
-        if self._remainoldtag:
-            allowed = set(self.__split_tag_names(self._preserve_tag_names))
-            source_labels = self.__get_label(torrent, source_type)
-            labels.extend(label for label in source_labels if not allowed or label in allowed)
+        labels = self.source_labels(torrent, source_type)
         labels.extend(self._torrent_tags)
         if category_label and self._remainoldcat:
             category = self.__get_category(torrent, source_type)
@@ -828,12 +832,16 @@ class TorrentTransfer(_PluginBase):
         logger.error(f"不支持的下载器类型")
         return None
 
-    def record_handoff(self, source, target, torrent_hash, download_id):
-        """只为已经交接的任务记录原下载器与目标哈希。"""
+    def record_handoff(self, source, target, torrent_hash, download_id, *,
+                       created_target, source_added_at, target_added_at):
+        """区分本次新建与同哈希去重，避免把已有目标的手动标签当成转移所得。"""
         self.save_data(key=f"{source.name}-{torrent_hash}",
                        value={
                            "to_download": target.name,
                            "to_download_id": download_id,
+                           "created_target": created_target,
+                           "source_added_at": source_added_at,
+                           "target_added_at": target_added_at,
                            "delete_source": self._deletesource,
                            "delete_duplicate": self._deleteduplicate,
                        })
