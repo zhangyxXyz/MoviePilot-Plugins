@@ -173,6 +173,65 @@ def recent_uploads(plugin, downloader, ready, rows, now=None):
     return result
 
 
+def _low_window(points, now, end, limit):
+    """以本轮为截止点。跨日界的增量整笔计入，跨 6 小时界的传输也会阻止缩短闲置。"""
+    start = now - DAY
+    uploaded, edge = 0, None
+    for left, right, main, aux, down, valid in points:
+        if type(left) is not int or type(right) is not int:
+            return False
+        if right <= start:
+            continue
+        if valid is not True or not 0 < left < right <= end:
+            return False
+        if (edge is None and left > start) or (edge is not None and left != edge):
+            return False
+        if any(type(n) is not int or n < 0 for n in (main, aux, down)) or down:
+            return False
+        # 连续零流量样本会被合并，只有静默区间可以长于最大采样间隔。
+        if main + aux and (right - left > MAX_GAP or right > now - 6 * HOUR):
+            return False
+        uploaded += main + aux
+        edge = right
+    return edge == end and 0 < uploaded < limit
+
+
+def _same_sample(row, prior, end, size):
+    if not row or type(row.get('total_size')) is not int or row['total_size'] != size:
+        return False
+    return (isinstance(prior, list) and all(type(n) is int for n in prior)
+            and prior == _counter(row, end))
+
+
+def low_uploads(plugin, downloader, rows, threshold_mib, now=None) -> dict[str, tuple[str, ...]]:
+    """只读整组小额上传证据。调用方另行核对实际文件组、保留期、Tracker 和考核。"""
+    if type(threshold_mib) is not int or not 1 <= threshold_mib <= 1024:
+        return {}
+    try:
+        now = int(time.time() if now is None else now)
+        data = _read(plugin, downloader)
+        end = data.get('sampled_at', 0)
+        if not end or not 0 <= now - end <= MAX_GAP:
+            return {}
+        result = {}
+        for g, raw in zip(_groups(data['groups']), data['groups']):
+            h, members = g['hash'], g['hashes']
+            # 本次实时计数与末次快照逐项相等，才能把末尾未采样的时间视作静默。
+            if raw['hashes'] != members or not all(
+                    _same_sample(rows.get(k), data['counters'].get(k), end, g['size']) for k in members):
+                continue
+            key = f"{h}:{data['counters'][h][0]}"
+            if data['current'].get(h) != key:
+                continue
+            series = data['history'].get(key)
+            if (series and type(series['size']) is int and series['size'] == g['size'] and series['site'] == g['site']
+                    and _low_window(series['points'], now, end, threshold_mib * 1024**2)):
+                result[h] = tuple(members)
+        return result
+    except (KeyError, AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        return {}
+
+
 def report(plugin, downloader, groups=None, now=None):
     """按末次采样时刻给出近 24 小时、近 7 天、自然日和当前组明细。不会采样或写库。"""
     now = int(time.time() if now is None else now)

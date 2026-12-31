@@ -65,3 +65,11 @@ def test_integer_guardrails(key):
         for invalid in (1, 24, 47):
             with pytest.raises(ValidationError):
                 Settings(**{key: invalid})
+
+
+def test_small_upload_opt_in_roundtrip():
+    assert Settings().global_low_yield_reclaim is False
+    with pytest.raises(ValidationError):
+        Settings(global_low_yield_reclaim='false')
+    active = Settings(**ACTIVE, global_low_yield_reclaim=True, global_low_yield_mib=1, global_inactive_hours=24)
+    assert Settings.model_validate(active.model_dump()).global_low_yield_reclaim is True

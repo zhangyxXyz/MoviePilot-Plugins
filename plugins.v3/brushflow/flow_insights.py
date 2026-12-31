@@ -6,7 +6,7 @@ from app.sdk.logging import logger
 
 from . import yield_stats
 from .demand import KEY as DEMAND_KEY, MULTI_HOURS
-from .guarded_cleanup import tags, iyuu_grace
+from .guarded_cleanup import tags, iyuu_grace, low_yield_limit, LOW_IDLE_HOURS
 
 HOUR = 3600
 
@@ -121,7 +121,7 @@ def _low(group, threshold, sampled, entries):
         return False, '未完成或仍在保留期'
     if not group.get('signals_ok') or day['downloaded']:
         return False, '仍有需求、传输或保护标记'
-    if not group.get('quiet_from') or sampled - group['quiet_from'] < 6 * HOUR:
+    if not group.get('quiet_from') or sampled - group['quiet_from'] < LOW_IDLE_HOURS * HOUR:
         return False, '最近活动未满 6 小时'
     if not day['uploaded']:
         return False, '24 小时无上传，沿用常规检查'
@@ -132,7 +132,7 @@ def _low(group, threshold, sampled, entries):
         if (not e.get('signal') or e.get('peak') != 0 or e.get('paused') is not False
                 or abs(sampled - e.get('last', 0)) > 2 * HOUR):
             return False, 'Tracker 待复核'
-    return True, '仅预览 · 仍须核对考核和文件引用'
+    return True, '符合初筛，仍须复核流量、考核和文件引用'
 
 
 def overview(plugin):
@@ -141,7 +141,9 @@ def overview(plugin):
     downloader = next(iter(names)) if len(names) == 1 else None
     data = yield_stats.report(plugin, downloader)
     threshold = getattr(plugin, '_global_low_yield_mib', 1)
-    data.update(low_yield_mib=threshold, tracker_grace_hours=getattr(plugin, '_global_tracker_grace_hours', 0),
+    enabled = bool(low_yield_limit(plugin) and (getattr(plugin, '_global_inactive_hours', 0) or 0) > LOW_IDLE_HOURS)
+    data.update(low_yield_mib=threshold, low_yield_reclaim=enabled,
+                tracker_grace_hours=getattr(plugin, '_global_tracker_grace_hours', 0),
                 candidates=[])
     for task in tasks:
         runs = plugin._get_task_data(task.id, 'runs') or []
@@ -157,4 +159,7 @@ def overview(plugin):
         group['reason'] = reasons.get(group['hash'], '')
         group['tracker_reason'] = _tracker(entries, group, getattr(plugin, '_global_stale_demand_hours', 0))
         group['low_candidate'], group['low_preview'] = _low(group, threshold, data['sampled_at'], entries)
+        if enabled and group['low_candidate'] and any(
+                t.name == group['site'] and getattr(t, 'seed_inactivetime', None) is not None for t in tasks):
+            group['low_candidate'], group['low_preview'] = False, '站点已单独设置闲置时间'
     return data

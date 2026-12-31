@@ -150,7 +150,7 @@ function analysisSettings({ global_tracker_grace_hours = 0, global_low_yield_mib
   const trackerGrace = retentionHours(global_tracker_grace_hours)
   const lowYield = retentionHours(global_low_yield_mib)
   if (lowYield == null || lowYield > 1024) {
-    return { issue: { tab: 'general', message: '低上传量预览阈值须为 0 至 1024 的整数。' } }
+    return { issue: { tab: 'general', message: '小额上传阈值须为 0 至 1024 的整数。' } }
   }
   if (trackerGrace == null || trackerGrace > 2) {
     return { issue: { tab: 'capacity', message: 'Tracker 人数归零后可保留 0 至 2 个整小时的观察记录。' } }
@@ -196,6 +196,7 @@ export function settingsFromStatus(status = {}) {
     global_stale_demand_hours: status.global_stale_demand_hours ?? 0,
     global_tracker_grace_hours: status.global_tracker_grace_hours ?? 0,
     global_low_yield_mib: status.global_low_yield_mib ?? 1,
+    global_low_yield_reclaim: lowYieldReclaimActive(status),
     global_cleanup_mode: status.global_cleanup_mode || 'preview',
     global_stall_after: status.global_stall_after || '',
     global_stall_enabled: status.global_stall_enabled ?? true,
@@ -247,6 +248,18 @@ export function strictCapacityMode(settings) {
 
 export function iyuuReclaimActive(settings) {
   return settings.global_proxy_delete === true && strictCapacityMode(settings) && settings.global_iyuu_reclaim === true
+}
+
+export function canReclaimLowYield(settings) {
+  const limit = retentionHours(settings.global_low_yield_mib ?? 0)
+  const hours = seedHours(settings.global_inactive_hours)
+  return settings.global_proxy_delete === true && strictCapacityMode(settings)
+    && limit > 0 && limit <= 1024 && Number.isFinite(hours) && hours > 6
+}
+
+export function lowYieldReclaimActive(settings, task = {}) {
+  const inherited = task.seed_inactivetime == null || task.seed_inactivetime === ''
+  return inherited && settings.global_low_yield_reclaim === true && canReclaimLowYield(settings)
 }
 
 export function onDemandActive(settings) {
@@ -319,6 +332,7 @@ export function normalizeSettings(settings = {}) {
   })
   result.global_stall_reclaim = result.global_stall_reclaim === true && canReclaimStalls(result)
   result.global_iyuu_reclaim = iyuuReclaimActive(result)
+  result.global_low_yield_reclaim = lowYieldReclaimActive(result)
   result.global_on_demand_cleanup = onDemandActive(result)
   delete result.global_iyuu_exempt_sites
   result.global_proxy_delete = Boolean(result.global_proxy_delete)
@@ -433,6 +447,12 @@ export function globalDeleteSections(settings = {}, task = {}) {
     const idle = `连续未活动至少 ${settings.global_inactive_hours} 小时`
     retention.push(hours > 0 ? `累计做种至少 ${hours} 小时且${idle}` : `不要求累计做种，${idle}`)
     sections.push({ title: '保留条件', lines: retention })
+    if (lowYieldReclaimActive(settings, task)) {
+      sections.push({ title: '小额上传例外', lines: [
+        `整组近 24 小时有上传但不足 ${settings.global_low_yield_mib} MiB，且无下载`,
+        '上报正常且无人下载时，闲置满 6 小时可提前回收。保留期及复核条件不变',
+      ] })
+    }
     if (!hours) {
       sections.push({ title: '排队保护', lines: [queued > 0 ? `排队主种还须完成满 ${queued} 小时` : '排队主种始终保留'] })
     }
@@ -487,11 +507,12 @@ export function globalDeleteSummary(settings = {}, task = {}) {
   const hours = Number(settings.global_min_seed_hours || 0)
   if (strictCapacityMode(settings)) {
     if (!hasRequiredDurations(settings)) return '时长未设全，保留任务'
+    const exception = lowYieldReclaimActive(settings, task) ? ' · 小额上传例外 6小时' : ''
     if (hours === 0) {
       const { queued } = reclaimPeriods(settings)
-      return `闲置≥${duration(settings.global_inactive_hours)} · ${queued ? '排队主种完成满' + duration(queued) : '排队保留'}`
+      return `闲置≥${duration(settings.global_inactive_hours)} · ${queued ? '排队主种完成满' + duration(queued) : '排队保留'}${exception}`
     }
-    return `做种≥${duration(hours)}且闲置≥${duration(settings.global_inactive_hours)}`
+    return `做种≥${duration(hours)}且闲置≥${duration(settings.global_inactive_hours)}${exception}`
   }
   if (hours > 0) rules.push(duration(hours))
   if (Number(settings.global_inactive_hours) > 0) rules.push(`闲置${duration(settings.global_inactive_hours)}`)

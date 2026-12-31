@@ -159,7 +159,8 @@ GLOBAL_LIMIT_FIELDS = (
 STALL_DEFAULTS = {'global_stall_after':'','global_cleanup_mode':'preview','global_cleanup_roots':[],'global_stall_enabled': True, 'global_stall_pause': False, 'global_pause_expired': True, 'global_stall_resume': False, 'global_stall_minutes': 30, 'global_retry_minutes': 120, 'global_retry_limit': 3, 'global_stall_notify': False, 'global_stall_reclaim': False,
                   'global_iyuu_reclaim': False, 'global_iyuu_grace_hours': 0, 'global_min_retention_hours': 48,
                   'global_on_demand_cleanup': False, 'global_queued_retention_hours': 168,
-                  'global_stale_demand_hours': 0, 'global_tracker_grace_hours': 0, 'global_low_yield_mib': 1}
+                  'global_stale_demand_hours': 0, 'global_tracker_grace_hours': 0, 'global_low_yield_mib': 1,
+                  'global_low_yield_reclaim': False}
 
 GLOBAL_DYNAMIC_DELETE_FIELDS = (
     *STALL_DEFAULTS,
@@ -276,7 +277,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.13.0"
+    plugin_version = "6.13.1"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"

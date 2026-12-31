@@ -51,7 +51,7 @@ const api = {
         name:'Episode'.repeat(20),reason:'核验考核',tracker_reason:'单人观察 2/48 小时',
         low_preview:'上传超过预览阈值',low_candidate:false,eta:1798630000}]
       return {success:true,data:{sampled_at:1798568555,day,week,groups,sites:[{site,day,week}],
-        days:[{date:'2026-12-30',...day}],low_yield_mib:1,
+        days:[{date:'2026-12-30',...day}],low_yield_mib:data.global_low_yield_mib ?? 1,low_yield_reclaim:data.global_low_yield_reclaim,
         candidates:[{site,enabled:true,usable:6,total:100,peers_positive:6,seeders_positive:80,at:'2026-12-30 01:00:00'}]}}
     }
     if (url.endsWith('/status')) return {success:true,data:structuredClone(data)}
@@ -111,6 +111,7 @@ async function main() {
       await button('收益分析').click()
       const analysis=page.getByRole('dialog',{name:'收益分析'})
       await analysis.getByText('1 GiB / GiB').waitFor()
+      await analysis.getByText('小额上传仅预览',{exact:false}).waitFor()
       await text('候选人数覆盖情况').click()
       await text('甲站 · 有效 6/100').waitFor()
       await analysis.locator('.yield-group summary').press('Enter')
@@ -192,6 +193,10 @@ async function main() {
       await settings.getByText('联动回收 IYUU 辅种').click()
       await field('零流量辅种观察期（小时）').waitFor({state:'hidden'})
       await settings.getByText('容量不足时按需清理').click()
+      const small=field('小额上传例外回收')
+      assert.equal(await small.isChecked(),false)
+      await settings.getByText('小额上传例外回收',{exact:true}).click()
+      await settings.getByText('闲置满 6 小时即可提前永久删除',{exact:false}).waitFor()
       await field('累计做种（小时）').fill('0')
       assert.equal(await field('排队主种保留期（小时）').inputValue(),'168')
       assert.equal(await field('Tracker 观察期（小时）').inputValue(),'0')
@@ -209,8 +214,9 @@ async function main() {
       await settings.getByText('最低保留期 48 小时').waitFor()
       await button('调整保留期').click()
       assert.equal(await retention.inputValue(),'48')
-      assert.equal(await field('低上传量预览阈值（MiB）').inputValue(),'1')
-      await field('低上传量预览阈值（MiB）').fill('5')
+      assert.equal(await field('小额上传阈值（MiB）').inputValue(),'1')
+      await field('小额上传阈值（MiB）').fill('5')
+      await settings.getByText('提高阈值',{exact:false}).waitFor()
       await fits(page.locator('.flow-settings__body'),'常规')
       await retention.fill('')
       await tab('停滞重试').click()
@@ -244,6 +250,7 @@ async function main() {
       assert.equal(saved.global_stale_demand_hours,48)
       assert.equal(saved.global_tracker_grace_hours,2)
       assert.equal(saved.global_low_yield_mib,5)
+      assert.equal(saved.global_low_yield_reclaim,true)
       assert.equal(saved.global_min_retention_hours,72)
       assert.equal(saved.global_retry_limit,4)
       assert.equal(saved.global_iyuu_reclaim,false)
@@ -253,6 +260,11 @@ async function main() {
       assert.equal(saved.global_seed_size,12)
       assert.equal('global_iyuu_exempt_sites' in saved,false)
       assert.equal('capacity_preview' in saved,false)
+      await page.evaluate(()=>window.yieldMode='normal')
+      await button('收益分析').click()
+      await analysis.getByText('容量清理可提前永久删除任务和文件',{exact:false}).waitFor()
+      await button('关闭收益分析').click()
+      await analysis.waitFor({state:'hidden'})
       await button('全局设置').click()
       await field('同时下载任务数').fill('9')
       await retention.fill('0')
@@ -271,6 +283,7 @@ async function main() {
       await button('运行详情').click()
       await report.getByText('已关闭',{exact:true}).waitFor()
       await report.getByText('容量不足时按缺口回收').waitFor()
+      await report.getByText('整组 24 小时上传不足 5 MiB',{exact:false}).waitFor()
       await report.getByText('单人 48 小时 · 多人 168 小时').waitFor()
       await report.getByText('当时最低保留期 36 小时',{exact:false}).waitFor()
       assert.equal(await skips.locator('li').count(),0)

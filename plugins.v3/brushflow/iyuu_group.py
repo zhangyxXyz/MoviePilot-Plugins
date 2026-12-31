@@ -59,17 +59,17 @@ def _assessment(manager, row, name, sid, now):
     return 'exempt' if result.get('exempt') is True else result['state']
 
 
-def group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash=None, *, demand_checked=False):
+def group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash=None, *, demand_checked=False, low_yield=False):
     """返回可重复比对的证据，不保存 Tracker URL、动态计时或核验剩余时间。"""
     try:
-        return _group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash, demand_checked)
+        return _group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash, demand_checked, low_yield)
     except ValueError:
         raise
     except Exception:
         raise ValueError('IYUU 辅种记录、下载器或站点核验不完整') from None
 
 
-def _group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash, demand_checked):
+def _group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash, demand_checked, low_yield):
     from app.db.oper.site import SiteOper
     from app.sdk.plugin import PluginManager
     from app.sdk.services import DownloaderHelper
@@ -120,7 +120,7 @@ def _group_evidence(plugin, name, rows, files, hashes, now, trackers_by_hash, de
         if grace and retention_reason(row, grace, now):
             raise CleanupHold(f'零流量辅种未满 {grace} 小时或完成时间不明', h)
         hold = seed_hold(row, {'inactive_hours': (grace or hours) if hours > 0 else 0}, now,
-                         require_seed_time=False, demand_checked=demand_checked)
+                         require_seed_time=False, demand_checked=demand_checked, low_yield=low_yield)
         if hold:
             raise CleanupHold(hold, h)
 

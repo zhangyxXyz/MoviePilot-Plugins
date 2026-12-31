@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  cloneTask, normalizeSettings, normalizeTask, settingsFromStatus, settingsIssue,
+  cloneTask, globalDeleteRules, globalDeleteSummary, lowYieldReclaimActive, normalizeSettings,
+  normalizeTask, settingsFromStatus, settingsIssue,
 } from '../../../plugins.v3/brushflow/src/utils.js'
 import {
   sampleBytes, sampleDuration, sortYieldGroups, yieldRate,
@@ -15,6 +16,7 @@ test('旧配置保持发布时间优先，归零不保留，低上传量默认�
   const saved = normalizeSettings(draft)
   assert.equal(saved.global_tracker_grace_hours, 0)
   assert.equal(saved.global_low_yield_mib, 1)
+  assert.equal(saved.global_low_yield_reclaim, false)
   for (const [key, max, tab] of [
     ['global_tracker_grace_hours', 2, 'capacity'],
     ['global_low_yield_mib', 1024, 'general'],
@@ -29,6 +31,27 @@ test('旧配置保持发布时间优先，归零不保留，低上传量默认�
       assert.equal(normalizeSettings(status)[key], Number(value))
     }
   }
+})
+
+test('小额上传回收必须明确开启，关闭容量回收或阈值后不会隐式复开', () => {
+  const enabled = { global_proxy_delete: true, global_cleanup_mode: 'reclaim', global_inactive_hours: 24,
+    global_min_seed_hours: 0, global_cleanup_roots: ['/data/Flow'], global_low_yield_reclaim: true, global_low_yield_mib: 1 }
+  assert.equal(normalizeSettings(settingsFromStatus(enabled)).global_low_yield_reclaim, true)
+  for (const patch of [
+    { global_proxy_delete: false }, { global_cleanup_mode: 'preview' }, { global_cleanup_mode: 'retire' },
+    { global_inactive_hours: 6 }, { global_inactive_hours: null }, { global_low_yield_mib: 0 },
+    ...[1, 'true', 'false', undefined, null, false].map(global_low_yield_reclaim => ({ global_low_yield_reclaim })),
+  ]) {
+    const invalid = { ...enabled, ...patch }
+    assert.equal(settingsFromStatus(invalid).global_low_yield_reclaim, false)
+    const saved = normalizeSettings(invalid)
+    assert.equal(saved.global_low_yield_reclaim, false)
+    assert.equal(lowYieldReclaimActive({ ...enabled, global_low_yield_reclaim: saved.global_low_yield_reclaim }), false)
+  }
+  assert.match(globalDeleteSummary(enabled), /小额上传例外/)
+  assert.match(globalDeleteRules(enabled), /近 24 小时有上传但不足 1 MiB.*闲置满 6 小时/)
+  assert.doesNotMatch(globalDeleteRules(enabled, { seed_inactivetime: 24 * 60 }), /闲置满 6 小时/)
+  assert.doesNotMatch(globalDeleteSummary(enabled, { seed_inactivetime: 24 * 60 }), /小额上传例外/)
 })
 
 test('区分零流量、空数据和样本不足，避免把不足 1 字节的比率显示为 0', () => {

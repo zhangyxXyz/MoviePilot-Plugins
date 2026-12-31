@@ -12,12 +12,24 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .demand import DemandWindow, activity_reason, quiet_row
+from .demand import DemandWindow, activity_reason, quiet_row, tracker_report
 
 GIB = 1024 ** 3
 REVISION = "20261231.2"
 # 两个站点的五分钟检查可能紧挨着执行，不能当作两次独立确认。
 REVIEW_GAP_SECONDS = 60
+LOW_IDLE_HOURS = 6
+
+
+def low_yield_limit(plugin):
+    """仅在已启用文件回收的容量清理中，允许按小额上传缩短闲置时间。"""
+    limit = getattr(plugin, '_global_low_yield_mib', 0)
+    if (getattr(plugin, '_global_low_yield_reclaim', False) is True
+            and getattr(plugin, '_global_proxy_delete', False) is True
+            and getattr(plugin, '_global_cleanup_mode', '') == 'reclaim'
+            and type(limit) is int and 0 < limit <= 1024):
+        return limit
+    return 0
 
 
 def configured_hr_tags():
@@ -106,6 +118,7 @@ def resolve_task_policy(plugin, task):
     policy["skip_seed_target"] = type(hours) in (int, float) and hours == 0
     policy["queue_hours"] = number(getattr(plugin, "_global_queued_retention_hours", 168))
     minutes = getattr(task, "seed_inactivetime", None)
+    policy["custom_inactive"] = minutes is not None
     policy["inactive_hours"] = number(minutes) / 60 if minutes is not None else number(getattr(plugin, "_global_inactive_hours", None) or 0)
     policy["protected_tags"] = {v.strip() for v in str(resolve("delete_except_tags") or "").split(",") if v.strip()}
     return policy
@@ -206,7 +219,7 @@ def _unmatched(row, role, complete, policy, now):
 
 def build_plan(rows, files, min_hours, protected_hashes=(), protected_tags=(),
                required_tags=("刷流",), min_hours_by_hash=None, inactive_hours=0, now=None, policy=None, hr_hashes=(), promotion_expiries=None, task_policies=None, hr_decisions=None, hr_tags=(), always_protected_tags=(), iyuu_owners=(),
-               min_retention_hours=0, iyuu_grace_hours=0):
+               min_retention_hours=0, iyuu_grace_hours=0, low_groups=None):
     """Pure planner. files maps hash to [{path, size, valid}], in canonical paths."""
     task_policies = task_policies or {}
     policy = dict(policy or {})
@@ -280,6 +293,9 @@ def build_plan(rows, files, min_hours, protected_hashes=(), protected_tags=(),
                 break
         if hold:
             continue
+        short_idle = bool(low_groups and low_groups.get(main) == tuple(sorted(hashes))
+                          and not any(p.get("custom_inactive") for p in task_policies.get(main, []))
+                          and (linked or len(hashes) == 1))
         reason = None
         seed_times = []
         matched_rules = {}
@@ -321,7 +337,8 @@ def build_plan(rows, files, min_hours, protected_hashes=(), protected_tags=(),
                 reason = "文件状态或路径无法验证"
                 break
             seed_time = optional_number(t.get("seeding_time")) or 0
-            owner_rules = [match_rules(t, complete, p["min_seed_hours"], p["inactive_hours"], now, p,
+            owner_rules = [match_rules(t, complete, p["min_seed_hours"],
+                                       LOW_IDLE_HOURS if short_idle else p["inactive_hours"], now, p,
                                        h in hr_hashes or bool(tags(t) & hr_tags), promotion_expiries.get(h)) for p in effective]
             rules = sorted({rule for matches in owner_rules for rule in matches}) if all(owner_rules) else []
             if not rules:
@@ -342,6 +359,9 @@ def build_plan(rows, files, min_hours, protected_hashes=(), protected_tags=(),
             "matched_rules": matched_rules,
             "required_hours": {h: max(p["min_seed_hours"] for p in task_policies[h]) if task_policies.get(h) else min_hours_by_hash.get(h, min_hours) for h in sorted(hashes)},
         })
+        if short_idle:
+            eligible[-1]['low_yield'] = True
+            matched_rules[main].append(f'整组小额上传，连续闲置至少 {LOW_IDLE_HOURS} 小时')
     eligible.sort(key=lambda g: (any(by_hash[h].get("upspeed", 0) for h in g["hashes"]),
                                  -g["seed_seconds"],
                                  max(optional_number(by_hash[h].get("last_activity")) or 0 for h in g["hashes"]),
@@ -433,7 +453,7 @@ def policy_metadata(plugin, downloader_name):
     return hr_hashes, expiries
 
 
-def seed_hold(row, policy, now, *, require_seed_time=True, demand_checked=False):
+def seed_hold(row, policy, now, *, require_seed_time=True, demand_checked=False, low_yield=False):
     """返回阻止整组回收的首个条件。累计做种、排队和闲置各自计时。"""
     role = '主种' if require_seed_time else '辅种'
     if activity := activity_reason(row):
@@ -456,8 +476,9 @@ def seed_hold(row, policy, now, *, require_seed_time=True, demand_checked=False)
             return _elapsed('主种累计做种', row['seeding_time'], policy['min_seed_hours'])
     if not policy['inactive_hours'] > 0:
         return role + '未设置连续闲置时长'
-    if now - max(row['last_activity'], row['completion_on']) < policy['inactive_hours'] * 3600:
-        return _idle_progress(row, role, policy['inactive_hours'], now)
+    idle = min(policy['inactive_hours'], LOW_IDLE_HOURS) if low_yield else policy['inactive_hours']
+    if now - max(row['last_activity'], row['completion_on']) < idle * 3600:
+        return _idle_progress(row, role, idle, now)
     return ''
 
 
@@ -504,6 +525,7 @@ def execute(plugin, *, dry_run=False, request=None):
 
     hours = getattr(plugin, '_global_stale_demand_hours', 0)
     tracker_grace = getattr(plugin, '_global_tracker_grace_hours', 0)
+    low_limit = low_yield_limit(plugin)
     queued = getattr(plugin, '_global_queued_retention_hours', 168)
     window = DemandWindow(plugin, downloader_name, hours=hours, read_only=dry_run or not reclaim)
     if request and (dry_run or not reclaim or not getattr(plugin, '_global_on_demand_cleanup', False)):
@@ -512,6 +534,7 @@ def execute(plugin, *, dry_run=False, request=None):
     def active():
         if (hours != getattr(plugin, '_global_stale_demand_hours', 0)
                 or tracker_grace != getattr(plugin, '_global_tracker_grace_hours', 0)
+                or low_limit != low_yield_limit(plugin)
                 or queued != getattr(plugin, '_global_queued_retention_hours', 168)
                 or request and not plugin._global_on_demand_cleanup):
             return False
@@ -536,8 +559,28 @@ def execute(plugin, *, dry_run=False, request=None):
 
     fixed_tags.update(t.strip() for t in re.split(r'[,，\n]', getattr(plugin, '_global_hr_tags', '') or '') if t.strip())
 
+    def small_uploads(by_hash):
+        if not low_limit or inactive_hours <= LOW_IDLE_HOURS:
+            return {}
+        from .yield_stats import low_uploads
+        now = time.time()
+        # 只对确实受常规闲置时间阻挡的组尝试例外。常规清理继续用原 Tracker 规则。
+        result = {}
+        for main, keys in low_uploads(plugin, downloader_name, by_hash, low_limit, now).items():
+            if not all(by_hash[h].get('state') == 'stalledUP' and quiet_row(by_hash[h], now)
+                       and not by_hash[h]['num_incomplete'] for h in keys):
+                continue
+            idle = {h: now - max(by_hash[h]['last_activity'], by_hash[h]['completion_on']) for h in keys}
+            if min(idle.values()) >= LOW_IDLE_HOURS * 3600 and any(
+                    elapsed < inactive_hours * 3600 and (h == main or not iyuu_grace(by_hash[h], grace))
+                    for h, elapsed in idle.items()):
+                result[main] = keys
+        return result
+
     def current():
         rows, files = snapshot(qbc)
+        by_hash = {t['hash']: t for t in rows}
+        low_groups = small_uploads(by_hash)
         protected, managed = protected_brush_hashes(plugin, downloader_name)
         protected.update(t['hash'] for t in rows if t['hash'] not in managed or '刷流' not in tags(t)
                          or t.get('state') not in {'stalledUP', 'queuedUP', 'uploading', 'forcedUP'}
@@ -545,13 +588,13 @@ def execute(plugin, *, dry_run=False, request=None):
                          or any(label.startswith('MP转移1/') for label in tags(t)))
         helper_tags = configured_hr_tags()
         plan = build_plan(rows, files, min_hours, protected, protected_tags, required,
-                          task_policies=policies_by_hash(plugin, downloader_name),
+                          task_policies=policies_by_hash(plugin, downloader_name), low_groups=low_groups,
                           inactive_hours=inactive_hours, policy=policy,
                           always_protected_tags=fixed_tags | helper_tags, iyuu_owners=managed if linked else (),
                           min_retention_hours=retention, iyuu_grace_hours=grace)
-        return plan, {t['hash']: t for t in rows}, files
+        return plan, by_hash, files
 
-    def check_demand(rows, hashes, main):
+    def check_demand(rows, hashes, main, low_yield=False):
         # 对全部成员复核，即使一项已阻止退出，也要暂停或作废其他成员过期的观察记录。
         checks, reasons = {}, []
         for h in [main, *(k for k in hashes if k != main)]:
@@ -560,6 +603,10 @@ def execute(plugin, *, dry_run=False, request=None):
             except Exception:
                 checks[h] = None
             reason = window.reason(rows[h], checks[h], now=time.time())
+            if low_yield and not reason:
+                report = tracker_report(checks[h], rows[h]['num_incomplete'])
+                if report.error or report.updating or report.count:
+                    reason = 'Tracker 未确认无人下载，不能使用小额上传例外'
             if reason:
                 role = '主种' if h == main else '辅种'
                 label = f'{role} {reason}' if reason.startswith('Tracker') else role + reason
@@ -568,9 +615,10 @@ def execute(plugin, *, dry_run=False, request=None):
             raise reasons[0]
         return checks
 
-    def affiliates(rows, files, hashes, checks):
+    def affiliates(rows, files, hashes, checks, low_yield):
         from .iyuu_group import group_evidence
-        return group_evidence(plugin, downloader_name, rows, files, hashes, time.time(), trackers_by_hash=checks, demand_checked=True)
+        return group_evidence(plugin, downloader_name, rows, files, hashes, time.time(), trackers_by_hash=checks,
+                              demand_checked=True, low_yield=low_yield)
 
     def prove(group, rows, files):
         hashes = group['hashes']
@@ -582,8 +630,10 @@ def execute(plugin, *, dry_run=False, request=None):
             raise ValueError('存在共享任务，保留整组')
         h = main
         row = rows[h]
-        checks = check_demand(rows, hashes, main) if reclaim else None
-        owners = verified_owners(plugin, downloader_name, row, reclaim=reclaim, demand_checked=reclaim)
+        short_idle = group.get('low_yield', False)
+        checks = check_demand(rows, hashes, main, short_idle) if reclaim else None
+        owners = verified_owners(plugin, downloader_name, row, reclaim=reclaim, demand_checked=reclaim,
+                                 low_yield=short_idle)
         if not owners:
             raise CleanupHold('主种没有匹配的刷流托管记录')
         if not mappings or mode == 'reclaim' and not roots:
@@ -606,7 +656,7 @@ def execute(plugin, *, dry_run=False, request=None):
             if group['bytes'] != row['total_size']:
                 raise ValueError('文件清单或远端下载状态待核验')
             if len(hashes) > 1:
-                evidence = affiliates(rows, files, hashes, checks)
+                evidence = affiliates(rows, files, hashes, checks, short_idle)
                 group.update(main=main, members=evidence['members'])
                 for key in evidence['members']:
                     group['matched_rules'][key] = ['IYUU 辅种整组闲置']
@@ -618,6 +668,8 @@ def execute(plugin, *, dry_run=False, request=None):
                           row.get('download_path'), row.get('category')])
             if timing := window.proof(hashes):
                 proof.append(timing)
+            if short_idle:
+                proof.append(['low_yield', low_limit, inactive_hours, LOW_IDLE_HOURS])
         digest = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
         return h, digest, identities, evidence
 
@@ -651,6 +703,7 @@ def execute(plugin, *, dry_run=False, request=None):
     def may_exit(before, manifests, group, main, exited, reviewed):
         # 在耗时的全端检查和每次退种后重新读取。新连接或新任务会终止本组操作。
         keys = [key for key in group['hashes'] if key not in exited]
+        short_idle = group.get('low_yield', False)
         fields = ('tags', 'save_path', 'content_path', 'download_path', 'root_path', 'added_on',
                   'state', 'upspeed', 'dlspeed', 'amount_left', 'completion_on', 'last_activity',
                   'downloaded', 'uploaded', 'category', 'name', 'total_size', 'force_start',
@@ -679,13 +732,18 @@ def execute(plugin, *, dry_run=False, request=None):
                     return False
                 if reclaim and manifest_for(qbc, row) != manifests[key]:
                     return False
-            checks = check_demand(by_hash, keys, main) if reclaim else None
+            if short_idle:
+                # 已退出的副本仍计入整组流量，不能在逐个退种时缩小统计范围。
+                if small_uploads({**before, **by_hash}).get(main) != tuple(group['hashes']):
+                    return False
+            checks = check_demand(by_hash, keys, main, short_idle) if reclaim else None
             if len(keys) > 1:
-                evidence = affiliates(by_hash, manifests, keys, checks)
+                evidence = affiliates(by_hash, manifests, keys, checks, short_idle)
                 previous = [item for item in reviewed['evidence'] if item['hash'] not in exited]
                 if evidence['main'] != main or evidence['evidence'] != previous:
                     return False
-            if not verified_owners(plugin, downloader_name, by_hash[main], reclaim=reclaim, demand_checked=reclaim):
+            if not verified_owners(plugin, downloader_name, by_hash[main], reclaim=reclaim, demand_checked=reclaim,
+                                   low_yield=short_idle):
                 return False
             # 查询 Tracker 缓存及核对个人考核期间，原先无连接的任务也可能已开始传输。
             live_rows()
@@ -911,7 +969,7 @@ def execute(plugin, *, dry_run=False, request=None):
     return len(report['deleted'])
 
 
-def verified_owners(plugin, name, row, *, reclaim=False, demand_checked=False):
+def verified_owners(plugin, name, row, *, reclaim=False, demand_checked=False, low_yield=False):
     """拒绝无归属、同哈希重加、暂停、未解除考核与站点不明的任务。"""
     from app.sdk.plugin import PluginManager
     h, added = row['hash'], optional_number(row.get('added_on'))
@@ -940,7 +998,10 @@ def verified_owners(plugin, name, row, *, reclaim=False, demand_checked=False):
             if (tags(row) != {'刷流', task.brush_tag, '已整理'}
                     or row.get('category') != (getattr(task, 'qb_category', None) or '')):
                 raise CleanupHold('主种标签或分类与托管记录不符')
-            hold = seed_hold(row, resolve_task_policy(plugin, task), time.time(), demand_checked=demand_checked)
+            if low_yield and getattr(task, 'seed_inactivetime', None) is not None:
+                raise CleanupHold('站点另有闲置要求，不能使用小额上传例外')
+            hold = seed_hold(row, resolve_task_policy(plugin, task), time.time(), demand_checked=demand_checked,
+                             low_yield=low_yield)
             if hold:
                 raise CleanupHold(hold)
         try:

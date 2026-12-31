@@ -16,6 +16,7 @@ import {
   formatDuration,
   normalizeSettings,
   iyuuReclaimActive,
+  lowYieldReclaimActive,
   onDemandActive,
   capacityModeLabel,
   capacitySkipGroups,
@@ -551,6 +552,11 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
             <div class="report-row">
               <span>按需清理</span>
               <strong>{{ onDemandActive(status) ? '容量不足时按缺口回收' : '关闭' }}</strong>
+            </div>
+            <div class="report-row">
+              <span>小额上传例外</span>
+              <strong v-if="lowYieldReclaimActive(status)" class="text-warning">已开启 · 整组 24 小时上传不足 {{ status.global_low_yield_mib }} MiB 且非零 · 闲置 6 小时</strong>
+              <strong v-else>{{ status.global_low_yield_mib > 0 ? '仅预览' : '关闭' }}</strong>
             </div>
             <div class="report-row">
               <span>排队主种</span>

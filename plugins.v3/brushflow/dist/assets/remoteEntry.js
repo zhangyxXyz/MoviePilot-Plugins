@@ -2,17 +2,17 @@ const currentImports = {};
       const exportSet = new Set(['Module', '__esModule', 'default', '_export_sfc']);
       let moduleMap = {
 "./Page":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-BkWJaQsg.css"], false, './Page');
-      return __federation_import('./__federation_expose_Page-BmSMSKnb.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["BrushFlowWorkbench-gvrvap9v.css"], false, './Page');
+      return __federation_import('./__federation_expose_Page-BQPsz-Wq.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Config":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-BkWJaQsg.css"], false, './Config');
-      return __federation_import('./__federation_expose_Config-HuUcixmT.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["BrushFlowWorkbench-gvrvap9v.css"], false, './Config');
+      return __federation_import('./__federation_expose_Config-CfU3jIAZ.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Dashboard":()=>{
       dynamicLoadingCss(["__federation_expose_Dashboard-D4o7NCJP.css"], false, './Dashboard');
-      return __federation_import('./__federation_expose_Dashboard-Di0vr-CJ.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      return __federation_import('./__federation_expose_Dashboard-C4lj4cKH.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./AppPage":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-BkWJaQsg.css"], false, './AppPage');
-      return __federation_import('./__federation_expose_AppPage-D2-8CsAq.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
+      dynamicLoadingCss(["BrushFlowWorkbench-gvrvap9v.css"], false, './AppPage');
+      return __federation_import('./__federation_expose_AppPage-tQwk5ef6.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
       const seen = {};
       const dynamicLoadingCss = (cssFilePaths, dontAppendStylesToHead, exposeItemName) => {
         const metaUrl = import.meta.url;

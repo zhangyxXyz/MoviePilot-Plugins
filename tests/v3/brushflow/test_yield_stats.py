@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.plugins.brushflow.yield_stats import DAY, GIB, HOUR, KEY, WEEK, due, report, sample, settings
+from app.plugins.brushflow.yield_stats import DAY, GIB, HOUR, KEY, WEEK, due, low_uploads, report, sample, settings
 
 START = int(datetime(2026, 12, 31, 8, tzinfo=ZoneInfo(settings.TZ)).timestamp())
 M, A, N = '1' * 40, '2' * 40, '3' * 40
@@ -20,7 +20,7 @@ def group(h=M, aux=(), size=2*GIB, site='观众'):
 
 
 def row(up=0, down=0, added=START-10*DAY):
-    return dict(added_on=added, uploaded=up, downloaded=down, tracker='SECRET', save_path='/SECRET')
+    return dict(added_on=added, uploaded=up, downloaded=down, total_size=2*GIB, tracker='SECRET', save_path='/SECRET')
 
 
 @pytest.fixture
@@ -160,3 +160,103 @@ def test_first_interval_cannot_age_new_main_before_add(app):
         sample(app, FLOW, {M: row(i, added=START + HOUR // 2)}, [group()], START+i*HOUR)
     day = report(app, FLOW, now=START+DAY)['groups'][0]['day']
     assert day['hours'] == 23.5 and not day['complete'] and day['uploaded'] == 24
+
+
+def low_series(app, *, main=1, aux=2, down=0, hour=12, omit=()):
+    for i in range(25):
+        if i in omit:
+            continue
+        rows = {A: row(main if i >= hour else 0),
+                M: row(aux if i >= hour else 0, down if i >= hour else 0)}
+        sample(app, FLOW, rows, [group(A, aux=[M])], START+i*HOUR)
+    return rows
+
+
+def test_low_uploads_uses_whole_group_including_aux_and_never_writes(app):
+    rows = low_series(app, main=0, aux=1024**2-1)
+    db = json.dumps(app.db)
+    app.save_data.reset_mock()
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {A: (M, A)}
+    assert low_uploads(app, FLOW, rows, 1, START+DAY+2*HOUR) == {A: (M, A)}
+    assert low_uploads(app, FLOW, rows, 1, START+DAY+2*HOUR+1) == {}
+    assert low_uploads(app, FLOW, rows, 1, START+DAY-1) == {}
+    assert low_uploads(app, 'Archive', rows, 1, START+DAY) == {}
+    for invalid in (0, -1, 1025, True, 1.0, '1', None):
+        assert low_uploads(app, FLOW, rows, invalid, START+DAY) == {}
+    assert json.dumps(app.db) == db
+    app.save_data.assert_not_called()
+
+
+@pytest.mark.parametrize('params', [dict(main=0, aux=0), dict(main=1, aux=1024**2-1),
+                                    dict(down=1), dict(hour=19), dict(omit=[0]),
+                                    dict(omit=[3, 4]), dict(omit=[22, 23])])
+def test_low_uploads_blocks_zero_threshold_download_recent_traffic_or_gap(app, params):
+    rows = low_series(app, **params)
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {}
+
+
+def test_low_uploads_conservative_interval_boundaries(app):
+    # 第 0 到 2 小时合并采样，完整计入跨越回看起点的上传。
+    rows = low_series(app, hour=2, aux=1024**2-1, omit=[1])
+    assert low_uploads(app, FLOW, rows, 1, START+DAY+HOUR) == {}
+    assert low_uploads(app, FLOW, rows, 2, START+DAY+HOUR) == {A: (M, A)}
+    assert low_uploads(app, FLOW, rows, 2, START+DAY+2*HOUR) == {}
+
+
+def test_low_uploads_rolling_window_live_tail_and_six_hour_cutoff(app):
+    rows = low_series(app, hour=18, omit=[24])
+    assert low_uploads(app, FLOW, rows, 1, START+DAY-1) == {}
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {A: (M, A)}
+    for member in (M, A):
+        for change in (dict(uploaded=5), dict(downloaded=1), dict(added_on=START-HOUR), dict(uploaded=True)):
+            modified = {**rows, member: dict(rows[member], **change)}
+            assert low_uploads(app, FLOW, modified, 1, START+DAY) == {}
+        assert low_uploads(app, FLOW, {member: rows[member]}, 1, START+DAY) == {}
+
+
+@pytest.mark.parametrize('size', [GIB, 2.0*GIB, '2147483648', None, True])
+def test_low_uploads_member_size_must_equal_original_as_int(app, size):
+    rows = low_series(app)
+    for member in (M, A):
+        changed = {**rows, member: dict(rows[member], total_size=size)}
+        assert low_uploads(app, FLOW, changed, 1, START+DAY) == {}
+
+
+@pytest.mark.parametrize('change', ['readded', 'counter_reset', 'missed', 'missing_member'])
+def test_low_uploads_bad_aux_history_never_reuses_main_evidence(app, change):
+    for i in range(25):
+        rows = {M: row(int(i > 2)), A: row(1)}
+        group_now = group(aux=[A])
+        if i == 6:
+            if change == 'readded':
+                rows[A] = row(1, added=START+5*HOUR)
+            elif change == 'counter_reset':
+                rows[A] = row(0)
+            elif change == 'missed':
+                rows.pop(A)
+            else:
+                group_now = group()
+        sample(app, FLOW, rows, [group_now], START+i*HOUR)
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {}
+
+
+def test_low_uploads_new_known_aux_does_not_lose_main_history(app):
+    for i in range(25):
+        rows = {M: row(int(i > 2))}
+        if i >= 10:
+            rows[A] = row(1, added=START+10*HOUR-2)
+        sample(app, FLOW, rows, [group(aux=[A] if A in rows else [])], START+i*HOUR)
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {M: (M, A)}
+
+
+def test_low_uploads_bad_or_inconsistent_evidence(app):
+    rows = low_series(app)
+    data = app.db[KEY]
+    series = data['history'][data['current'][A]]
+    series['points'][1][2] = -1
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {}
+    series['points'][1][2] = 1
+    data['current'][A] = 'different'
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {}
+    data.pop('history')
+    assert low_uploads(app, FLOW, rows, 1, START+DAY) == {}

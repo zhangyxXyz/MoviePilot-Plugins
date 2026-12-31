@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import TagInput from './TagInput.vue'
 import {
-  capacityModes, canReclaimStalls, iyuuReclaimActive, onDemandActive, retentionLabel, settingsFromStatus, settingsIssue, strictCapacityMode, validCleanupRoots,
+  capacityModes, canReclaimLowYield, canReclaimStalls, iyuuReclaimActive, lowYieldReclaimActive, onDemandActive, retentionLabel, settingsFromStatus, settingsIssue, strictCapacityMode, validCleanupRoots,
 } from '../utils'
 
 const props = defineProps({
@@ -22,6 +22,7 @@ const low = ref(null)
 const high = ref(null)
 const tried = ref(false)
 const canLink = computed(() => local.value.global_proxy_delete && strictCapacityMode(local.value))
+const lowYieldActive = computed(() => lowYieldReclaimActive(local.value))
 const canRetry = computed(() => canReclaimStalls(local.value))
 const reclaimStalls = computed(() => canRetry.value && local.value.global_stall_reclaim)
 const showRoots = computed(() => tab.value !== 'general' && (canLink.value || reclaimStalls.value))
@@ -105,8 +106,13 @@ function save() {
           <h3>收益分析</h3>
           <div class="flow-retention mt-3">
             <VTextField v-model.number="local.global_low_yield_mib" type="number" min="0" max="1024" step="1"
-              label="低上传量预览阈值（MiB）" hint="填 0 关闭预览" persistent-hint />
-            <p>按主种和辅种近 24 小时的合计上传量判断。仅在收益分析中预览，不会删除任务或文件。</p>
+              label="小额上传阈值（MiB）" hint="填 0 关闭预览和例外回收" persistent-hint />
+            <div>
+              <p v-if="lowYieldActive" class="text-warning">小额上传例外已开启。提高阈值会让更多任务和文件可能被提前永久删除。</p>
+              <p v-else-if="local.global_low_yield_mib > 0">按主辅种近 24 小时合计上传量试算。当前仅预览，普通清理规则不变。</p>
+              <p v-else>小额上传预览和例外回收已关闭。</p>
+              <VBtn variant="text" color="primary" size="small" @click="tab = 'capacity'">设置容量清理</VBtn>
+            </div>
           </div>
         </section>
         <section v-else-if="tab === 'capacity'" key="capacity">
@@ -161,6 +167,16 @@ function save() {
                 ]" label="Tracker 人数归零后" hide-details />
                 <p>下载人数短暂归零时，可保留已观察时长和最高人数。超过所选时长后重新观察。</p>
               </div>
+              <VDivider class="my-4" />
+              <VSwitch :model-value="lowYieldActive" :disabled="!canReclaimLowYield(local)"
+                label="小额上传例外回收" color="warning" inset hide-details @update:model-value="local.global_low_yield_reclaim = $event" />
+              <div class="flow-inline">
+                <span>整组上传阈值 {{ local.global_low_yield_mib > 0 ? local.global_low_yield_mib + ' MiB' : '已关闭' }}</span>
+                <VBtn variant="text" color="primary" size="small" @click="tab = 'general'">调整上传阈值</VBtn>
+              </div>
+              <p v-if="!canReclaimLowYield(local)">启用需设置大于 0 的上传阈值，且全局连续闲置时间超过 6 小时。</p>
+              <p v-else>整组完整观察 24 小时，期间有上传但低于阈值、无下载，且 Tracker 上报正常、无人下载。零上传或站点单独设有闲置时间时仍按原规则处理。</p>
+              <p v-if="lowYieldActive" class="text-warning">需要腾出空间时，闲置满 6 小时即可提前永久删除整组任务和文件。仍须满足最低保留期、H&amp;R、文件引用和两轮无连接无传输检查。</p>
             </template>
             <details class="mt-4" :open="!canLink">
               <summary>{{ canLink ? '仅预览和仅移除任务时使用的条件' : '其他候选条件' }}</summary>
@@ -182,6 +198,7 @@ function save() {
             </template>
           </template>
           <p v-if="iyuuReclaimActive(draft) && !canLink" class="text-warning">保存后将关闭 IYUU 联动，H&amp;R 助手中的设置不变。</p>
+          <p v-if="lowYieldReclaimActive(draft) && !lowYieldActive" class="text-warning">保存后将关闭小额上传例外回收。</p>
           <p v-if="onDemandActive(draft) && (!canLink || !(local.global_disksize > 0))" class="text-warning">保存后将关闭按需清理。</p>
         </section>
         <section v-else key="stall">

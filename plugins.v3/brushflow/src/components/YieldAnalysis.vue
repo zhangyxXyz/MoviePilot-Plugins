@@ -20,7 +20,7 @@ const orders = computed(() => {
   const options = [{ title: '每 GiB 上传从低到高', value: 'low' }, { title: '每 GiB 上传从高到低', value: 'high' }]
   if (period.value === 'day' && report.value?.low_yield_mib > 0) {
     const count = groups.value.filter(group => group.low_candidate).length
-    options.push({ title: '仅低上传量预览（' + count + ' 组）', value: 'preview' })
+    options.push({ title: '仅看小额上传试算（' + count + ' 组）', value: 'preview' })
   }
   return options
 })
@@ -154,16 +154,18 @@ function volume(row, field) {
             </div>
             <p class="yield-note">按每 GiB 占用产生的上传量排名，同一文件只计一次空间。样本不足的组列在末尾。</p>
             <p v-if="report.tracker_grace_hours > 0" class="yield-note">Tracker 下载人数归零后，原有进度最多保留 {{ report.tracker_grace_hours }} 小时。</p>
+            <div v-if="period === 'day' && report.low_yield_mib > 0" class="mt-3">
+              <strong v-if="report.low_yield_reclaim === true" class="text-warning">小额上传例外已开启 · 容量清理可提前永久删除任务和文件</strong>
+              <strong v-else>小额上传仅预览 · 普通清理规则不变</strong>
+              <p class="yield-note">整组近 24 小时有上传但不足 {{ report.low_yield_mib }} MiB、无下载，已过保留期且闲置满 6 小时。零上传和站点自定闲置时间的任务按原规则处理。</p>
+              <p class="yield-note">试算结果仅供参考。实际回收须上报正常、无人下载，并通过 H&amp;R、文件引用及两轮无连接无传输检查。</p>
+            </div>
             <template v-if="groups.length">
               <div class="yield-filters">
                 <VTextField v-model="search" label="搜索站点、名称或哈希" type="search"
                   prepend-inner-icon="mdi-magnify" density="compact" hide-details />
                 <VSelect v-model="order" label="查看顺序" :items="orders" density="compact" hide-details />
               </div>
-              <p v-if="period === 'day' && report.low_yield_mib > 0" class="yield-note">
-                低上传量预览筛选整组近 24 小时有上传但不足 {{ report.low_yield_mib }} MiB、已过保留期且最近 6 小时无活动的任务。零上传沿用常规检查。
-                仅供核对，仍需检查考核和文件引用，不会据此删除。
-              </p>
               <p v-if="!visible.length" class="mt-3">没有符合当前条件的文件组。</p>
               <details v-for="group in visible" :key="group.hash" class="yield-group">
                 <summary>
@@ -172,7 +174,7 @@ function volume(row, field) {
                       <strong>{{ group.name || group.hash }}</strong>
                       <div class="yield-note">
                         {{ group.site }} · {{ sampleBytes(group.size) }} · 上传 {{ volume(group[period], 'uploaded') }}
-                        <span v-if="group.low_candidate && period === 'day'" class="text-warning"> · 低上传量预览</span>
+                        <span v-if="group.low_candidate && period === 'day'" class="text-warning"> · 小额上传试算命中</span>
                       </div>
                     </div>
                     <span class="yield-rate">
@@ -186,8 +188,8 @@ function volume(row, field) {
                   <div><dt>实测</dt><dd>{{ sampleDuration(group[period]) }} · 主种上传 {{ volume(group[period], 'main_uploaded') }} · 辅种上传 {{ volume(group[period], 'aux_uploaded') }} · 下载 {{ volume(group[period], 'downloaded') }}</dd></div>
                   <div v-if="group.reason"><dt>上轮清理</dt><dd>{{ group.reason }}</dd></div>
                   <div v-if="group.tracker_reason"><dt>Tracker</dt><dd>{{ group.tracker_reason }}</dd></div>
-                  <div v-if="group.eta > 0"><dt>时间条件</dt><dd>预计 {{ formatDateTime(group.eta * 1000) }} 满足保留期和闲置要求。再次活动会顺延，实际回收还需复核。</dd></div>
-                  <div v-if="report.low_yield_mib > 0 && group.low_preview"><dt>24 小时预览</dt><dd>{{ group.low_preview }}</dd></div>
+                  <div v-if="group.eta > 0"><dt>常规时间条件</dt><dd>预计 {{ formatDateTime(group.eta * 1000) }} 满足保留期和闲置要求。再次活动会顺延，实际回收还需复核。</dd></div>
+                  <div v-if="report.low_yield_mib > 0 && group.low_preview"><dt>24 小时试算</dt><dd>{{ group.low_preview }}</dd></div>
                   <div><dt>主种哈希</dt><dd>{{ group.hash }}</dd></div>
                 </dl>
               </details>

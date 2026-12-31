@@ -231,6 +231,7 @@ class BrushFlowSettingsPayload(BaseModel):
     global_stale_demand_hours: int = Field(0, ge=0, le=87600, strict=True)
     global_tracker_grace_hours: int = Field(0, ge=0, le=2, strict=True)
     global_low_yield_mib: int = Field(1, ge=0, le=1024, strict=True)
+    global_low_yield_reclaim: bool = Field(False, strict=True)
     global_on_demand_cleanup: bool = Field(False, strict=True)
     global_cleanup_mode: Literal["preview","retire","reclaim"] = "preview"
     global_cleanup_roots: list[str] = Field(default_factory=list)
