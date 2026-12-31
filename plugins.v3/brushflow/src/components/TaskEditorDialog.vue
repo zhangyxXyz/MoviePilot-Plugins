@@ -251,6 +251,10 @@ async function saveTask() {
                   <VSwitch v-model="localTask.rss_support" label="使用 RSS" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.except_subscribe" label="排除订阅" color="primary" hide-details inset />
                 </div>
+                <VSwitch v-model="localTask.demand_priority" label="优先选择下载需求高的种子" color="primary" hide-details inset />
+                <div class="text-body-2 text-medium-emphasis">
+                  下载和做种人数均大于零时，按「下载人数 ÷（做种人数 + 1）」从高到低选种。每 5 次新增中，第 5 次优先尝试新发布的种子。缺少有效人数时按发布时间排序，需要清理时仍优先选容量缺口小的种子。
+                </div>
               </section>
 
               <section class="editor-section">

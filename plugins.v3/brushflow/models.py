@@ -86,6 +86,7 @@ class BrushTaskPayload(BaseModel):
     save_path: Optional[str] = None
     delete_except_tags: Optional[str] = None
     dedupe_hash: bool = True
+    demand_priority: bool = Field(False, strict=True)
     dedupe_downloaders: list[str] = Field(default_factory=list)
     dedupe_site_id: bool = True
     except_subscribe: bool = True
@@ -228,6 +229,8 @@ class BrushFlowSettingsPayload(BaseModel):
     global_min_retention_hours: int = Field(48, ge=0, le=87600, strict=True)
     global_queued_retention_hours: int = Field(168, ge=0, le=87600, strict=True)
     global_stale_demand_hours: int = Field(0, ge=0, le=87600, strict=True)
+    global_tracker_grace_hours: int = Field(0, ge=0, le=2, strict=True)
+    global_low_yield_mib: int = Field(1, ge=0, le=1024, strict=True)
     global_on_demand_cleanup: bool = Field(False, strict=True)
     global_cleanup_mode: Literal["preview","retire","reclaim"] = "preview"
     global_cleanup_roots: list[str] = Field(default_factory=list)

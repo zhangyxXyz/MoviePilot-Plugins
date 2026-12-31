@@ -14,6 +14,7 @@ HOUR = 3600
 H = 'a' * 40
 TRACKER = dict(tier=0, status=2, num_leeches=1, url='https://tracker.example/SECRET')
 NONE = [dict(tier=-1), dict(tier=0, status=2, num_leeches=0)]
+ZERO = [dict(TRACKER, num_leeches=0)]
 
 
 def torrent(**changes):
@@ -188,6 +189,172 @@ def test_tracker_failure_cannot_hide_behind_updating_or_a_peer(env):
     assert not window.idle(torrent(num_leechs=1), bad, START+48*HOUR)
     window = sample(env, start=49, end=50)
     assert '1/48' in window.reason(torrent(), [TRACKER], START+50*HOUR)
+
+
+@pytest.mark.parametrize('between_samples', [True, False])
+@pytest.mark.parametrize('peak', [1, 3])
+def test_transient_zero_is_paused_until_new_healthy_sample(env, between_samples, peak):
+    window = sample(env, row=torrent(num_incomplete=peak))
+    # 老数据没有新字段。开启宽限后第一次采样应继续沿用旧证据。
+    env.db[KEY]['entries'][H].pop('subject')
+    env.plugin._global_tracker_grace_hours = 2
+    window = DemandWindow(env.plugin, 'Flow', 48)
+    assert not window.proof([H])
+    now = START + 48*HOUR
+    zero_at = now + (60 if between_samples else HOUR)
+    row = torrent(num_incomplete=0)
+    if not between_samples:
+        env.qb.torrents_trackers.return_value = ZERO
+        window.observe({H: row}, env.qb, zero_at)
+    assert window.idle(row, ZERO, zero_at)
+    saved = window.proof([H])
+    assert saved and window.entries[H]['zero_since'] == zero_at
+    writes = env.plugin.save_data.call_count
+    assert window.idle(row, ZERO, zero_at+10)
+    assert '等待下一次健康采样' in window.reason(torrent(), [TRACKER], zero_at+20)
+    assert env.plugin.save_data.call_count == writes
+    env.qb.torrents_trackers.return_value = [TRACKER]
+    window = sample(env, start=50, end=50)
+    entry = window.entries[H]
+    assert entry['elapsed'] == 48*HOUR and entry['peak'] == peak
+    assert entry['last_reason'] == '人数恢复，接续观察'
+    assert entry['reason_at'] == START + 50*HOUR
+    assert window.proof([H]) and saved != window.proof([H])
+    assert window.idle(torrent(), [TRACKER], START+50*HOUR) == (peak == 1)
+    next_sample = sample(env, start=51, end=51)
+    assert next_sample.entries[H]['elapsed'] == 49*HOUR
+    assert window.proof([H]) == next_sample.proof([H])
+    assert 'SECRET' not in json.dumps(env.db)
+
+
+@pytest.mark.parametrize('grace', [0, None, True, -1, 3, '2'])
+def test_disabled_or_invalid_grace_does_not_retain_old_demand(env, grace):
+    env.plugin._global_tracker_grace_hours = grace
+    window = sample(env)
+    now = START+48*HOUR
+    assert window.idle(torrent(num_incomplete=0), ZERO, now)
+    assert '0/48' in window.reason(torrent(), [TRACKER], now+2)
+    assert not window.proof([H])
+
+
+def test_expiry_from_first_zero_not_extended_by_repeated_zero_or_update(env):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env)
+    now = START + 48*HOUR
+    row = torrent(num_incomplete=0)
+    assert window.idle(row, ZERO, now)
+    env.qb.torrents_trackers.return_value = ZERO
+    window = sample(env, start=49, end=50, row=row)
+    assert window.entries[H]['zero_since'] == now
+    assert '更新' in window.reason(row, [dict(TRACKER, status=3)], now+2*HOUR)
+    assert '0/48' in window.reason(torrent(), [TRACKER], now+2*HOUR+1)
+    assert '超出宽限期' in window.entries[H]['last_reason']
+    assert not window.proof([H])
+
+
+@pytest.mark.parametrize('row,trackers,diagnosis', [
+    (dict(uploaded=11), [TRACKER], '传输计数变化'),
+    (dict(save_path='/new'), [TRACKER], '任务身份变化'),
+    (dict(upspeed=100), [TRACKER], '正在上传'),
+    ({}, [dict(TRACKER, status=4)], 'Tracker 上报失败'),
+    ({}, [dict(TRACKER, url='https://tracker.other/SECRET')], 'Tracker 变化'),
+])
+@pytest.mark.parametrize('check_only', [False, True])
+def test_unsafe_during_grace_erases_history_but_keeps_diagnosis(env, row, trackers, diagnosis, check_only):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env)
+    now = START + 48*HOUR
+    assert window.idle(torrent(num_incomplete=0), ZERO, now)
+    if check_only:
+        assert not window.idle(torrent(**row), trackers, now+HOUR)
+    else:
+        env.qb.torrents_trackers.return_value = trackers
+        window.observe({H: torrent(**row)}, env.qb, now+HOUR)
+    entry = env.db[KEY]['entries'][H]
+    assert entry['last_reason'] == diagnosis and not entry.get('elapsed')
+    assert not DemandWindow(env.plugin, 'Flow', 48).idle(torrent(), [TRACKER], now+HOUR)
+    assert 'SECRET' not in json.dumps(env.db)
+
+
+def test_zero_preview_does_not_change_window_or_proof(env):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env)
+    preview = DemandWindow(env.plugin, 'Flow', 48, read_only=True)
+    now = START + 48*HOUR
+    assert preview.idle(torrent(num_incomplete=0), ZERO, now)
+    assert not preview.proof([H])
+    assert window.idle(torrent(), [TRACKER], now+30)
+    assert env.plugin.save_data.call_count == 49
+
+
+@pytest.mark.parametrize('bad', [False, -1, 1.0, '2', START+52*HOUR, None])
+@pytest.mark.parametrize('stage', ['zero_since', 'resumed_at'])
+def test_corrupt_transition_does_not_renew_elapsed(env, bad, stage):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env)
+    assert window.idle(torrent(num_incomplete=0), ZERO, START+48*HOUR)
+    if stage == 'resumed_at':
+        window = sample(env, start=49, end=49)
+        assert window.idle(torrent(), [TRACKER], START+49*HOUR)
+    env.db[KEY]['entries'][H][stage] = bad
+    window = sample(env, start=50, end=50)
+    assert '0/48' in window.reason(torrent(), [TRACKER], START+50*HOUR)
+
+
+@pytest.mark.parametrize('reduced', [0, 1])
+def test_reducing_grace_cannot_reuse_looser_window(env, reduced):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env)
+    assert window.idle(torrent(num_incomplete=0), ZERO, START+48*HOUR)
+    window = sample(env, start=50, end=50)
+    assert window.idle(torrent(), [TRACKER], START+50*HOUR)
+    env.plugin._global_tracker_grace_hours = reduced
+    window = DemandWindow(env.plugin, 'Flow', 48)
+    assert '0/48' in window.reason(torrent(), [TRACKER], START+50*HOUR+60)
+    assert not window.proof([H])
+
+
+def test_two_zero_cycles_preserve_peak_without_counting_gaps(env):
+    env.plugin._global_tracker_grace_hours = 2
+    window = sample(env, row=torrent(num_incomplete=3))
+    for i in (48, 49):
+        assert window.idle(torrent(num_incomplete=0), ZERO, START+i*HOUR+1)
+        assert not window.idle(torrent(), [TRACKER], START+i*HOUR+2)
+        window = sample(env, start=i+1, end=i+1)
+    assert '48/168' in window.reason(torrent(), [TRACKER], START+50*HOUR)
+
+
+def test_group_rebound_invalidates_prior_zero_review(run_cleanup, monkeypatch):
+    f = run_cleanup
+    qb, _ = iyuu_fixture(f, monkeypatch)
+    f.plugin._global_stale_demand_hours = 48
+    f.plugin._global_tracker_grace_hours = 2
+    f.plugin._global_delete_size_range = '610-650'
+    qb.trackers[-1]['num_leeches'] = 1
+    assert not f.run(qb, mode='reclaim', prepare=True)
+    for _ in range(24):
+        assert not f.run(qb, mode='reclaim', elapsed=2*HOUR)
+    f.plugin._global_delete_size_range = '450-550'
+    qb.trackers[-1]['num_leeches'] = 0
+    assert not f.run(qb, mode='reclaim', elapsed=HOUR)
+    prior = f.data['guard_last_run']['reviewed']['d'*40]
+    qb.trackers[-1]['num_leeches'] = 1
+    # 即使此前已观察满 48 小时，回升后的首次健康采样也不能沿用无人时的放行。
+    assert not f.run(qb, mode='reclaim', elapsed=HOUR)
+    assert not qb.deletions and f.data['guard_last_run']['reviewed']['d'*40] != prior
+    assert f.run(qb, mode='reclaim', elapsed=61) == 1
+    assert qb.deletions == [['a'*40], ['d'*40]]
+
+
+def test_no_writes_for_repeated_uploading_samples(env):
+    window = sample(env)
+    now = START + 48*HOUR
+    for i in range(1, 11):
+        window.observe({H: torrent(state='uploading', upspeed=i, uploaded=10+i)}, env.qb, now+i*60)
+    assert window.entries[H]['last_reason'] == '正在上传'
+    assert env.plugin.save_data.call_count == 50
+    assert env.qb.torrents_trackers.call_count == 49
+    assert not window.idle(torrent(), [TRACKER], now+HOUR)
 
 
 @pytest.mark.parametrize('field,bad', [

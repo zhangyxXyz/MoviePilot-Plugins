@@ -21,6 +21,7 @@ export const taskDefaults = {
   exclude: null,
   size: null,
   seeder: null,
+  demand_priority: false,
   timezone_offset: 0,
   pubtime: null,
   min_seed_hours: null,
@@ -112,6 +113,7 @@ export function normalizeTask(task) {
   result.brush_interval = Number(result.brush_interval || 10)
   result.check_interval = Number(result.check_interval || 5)
   result.timezone_offset = Number(result.timezone_offset || 0)
+  result.demand_priority = result.demand_priority === true
   return result
 }
 
@@ -142,6 +144,18 @@ function retentionHours(value = defaultRetention) {
   if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null
   const hours = Number(value)
   return Number.isInteger(hours) && hours >= 0 && hours <= 87600 ? hours : null
+}
+
+function analysisSettings({ global_tracker_grace_hours = 0, global_low_yield_mib = 1 }) {
+  const trackerGrace = retentionHours(global_tracker_grace_hours)
+  const lowYield = retentionHours(global_low_yield_mib)
+  if (lowYield == null || lowYield > 1024) {
+    return { issue: { tab: 'general', message: '低上传量预览阈值须为 0 至 1024 的整数。' } }
+  }
+  if (trackerGrace == null || trackerGrace > 2) {
+    return { issue: { tab: 'capacity', message: 'Tracker 人数归零后可保留 0 至 2 个整小时的观察记录。' } }
+  }
+  return { trackerGrace, lowYield }
 }
 
 export function retentionLabel(value) {
@@ -180,6 +194,8 @@ export function settingsFromStatus(status = {}) {
     global_on_demand_cleanup: onDemandActive(status),
     global_queued_retention_hours: status.global_queued_retention_hours ?? defaultQueuedHours,
     global_stale_demand_hours: status.global_stale_demand_hours ?? 0,
+    global_tracker_grace_hours: status.global_tracker_grace_hours ?? 0,
+    global_low_yield_mib: status.global_low_yield_mib ?? 1,
     global_cleanup_mode: status.global_cleanup_mode || 'preview',
     global_stall_after: status.global_stall_after || '',
     global_stall_enabled: status.global_stall_enabled ?? true,
@@ -287,6 +303,10 @@ export function normalizeSettings(settings = {}) {
   if (error && result.global_proxy_delete && strictCapacityMode(result)) throw new Error(error)
   result.global_queued_retention_hours = queued ?? defaultQueuedHours
   result.global_stale_demand_hours = stale >= 48 ? stale : 0
+  const { trackerGrace, lowYield, issue } = analysisSettings(result)
+  if (issue) throw new Error(issue.message)
+  result.global_tracker_grace_hours = trackerGrace
+  result.global_low_yield_mib = lowYield
   result.global_iyuu_grace_hours = grace ?? 0
   result.global_min_seed_hours = seedHours(result.global_min_seed_hours)
   if (result.global_min_seed_hours != null && (!Number.isFinite(result.global_min_seed_hours) || result.global_min_seed_hours < 0)) {
@@ -423,9 +443,13 @@ export function globalDeleteSections(settings = {}, task = {}) {
     } else {
       sections.push({ title: '适用范围', lines: ['仅处理已完成的独占任务'] })
     }
-    sections.push({ title: 'Tracker', lines: stale >= 48
+    const trackerLines = stale >= 48
       ? ['上报正常，无人下载或满足观察期（按峰值）', `单人观察 ${stale} 小时无活动 · 多人观察 ${Math.max(168, stale)} 小时无活动`]
-      : ['须上报正常且无人下载'] })
+      : ['须上报正常且无人下载']
+    if (stale >= 48 && settings.global_tracker_grace_hours > 0) {
+      trackerLines.push(`人数归零后暂停计时，原有进度最多保留 ${settings.global_tracker_grace_hours} 小时`)
+    }
+    sections.push({ title: 'Tracker', lines: trackerLines })
     sections.push({ title: '清理前复核', lines: ['两轮无连接、无传输，H&R 已放行'] })
     if (onDemandActive(settings)) {
       sections.push({ title: '提前清理', lines: ['新任务只差空间时，按缺口提前清理'] })
@@ -498,6 +522,8 @@ export function settingsIssue(draft, low, high) {
   const integer = (v, min, max) => v !== '' && v != null && Number.isInteger(Number(v))
     && Number(v) >= min && Number(v) <= max
   if (retentionHours(draft.global_min_retention_hours) == null) return { tab: 'general', message: retentionError }
+  const { issue } = analysisSettings(draft)
+  if (issue) return issue
   if (!optional(draft.global_maxdlcount) || !Number.isInteger(Number(draft.global_maxdlcount || 0))) {
     return { tab: 'general', message: '同时下载任务数须为非负整数，留空表示不限。' }
   }

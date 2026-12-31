@@ -54,12 +54,12 @@ def quiet_row(row, now):
     return _observable(row, now) and not activity_reason(row)
 
 
-def _identity(row):
+def _identity(row, *, with_traffic=True):
     # 连接和上报会改变人数、活动时间。是否发生过实际传输按同一代任务的字节计数判断。
     return _signature([row.get(k) for k in (
         'hash', 'added_on', 'completion_on', 'uploaded', 'downloaded', 'total_size',
         'category', 'save_path', 'content_path', 'download_path', 'root_path',
-    )])
+    ) if with_traffic or k not in ('uploaded', 'downloaded')])
 
 
 @dataclass(frozen=True)
@@ -105,16 +105,32 @@ def tracker_report(trackers, incomplete=0):
     return TrackerReport(count, _signature(sorted(real)), updating)
 
 
-def _valid(entry, identity, now):
+def _valid(entry, identity, now, grace=0):
     if not isinstance(entry, dict) or entry.get('id') != identity:
         return False
     if any(type(entry.get(k)) is not int for k in ('first', 'last', 'count', 'elapsed', 'peak')):
         return False
     first, last, n = entry['first'], entry['last'], entry['count']
+    if 'zero_since' in entry and (entry.get('paused') is not True or not entry['peak'] or not grace
+                                  or type(entry['zero_since']) is not int or not first <= entry['zero_since'] <= now):
+        return False
+    if 'resumed_at' in entry and (not grace or 'zero_since' in entry
+                                  or type(entry['resumed_at']) is not int or not first <= entry['resumed_at'] <= last
+                                  or type(entry.get('grace_used')) is not int or not 0 < entry['grace_used'] <= grace):
+        return False
     return (n > 0 and 0 < first <= last <= now and now - last <= MAX_GAP
             and (n - 1) * INTERVAL <= last - first <= (n - 1) * MAX_GAP
             and 0 <= entry['elapsed'] <= last - first and entry['peak'] >= 0
             and type(entry.get('paused')) is bool)
+
+
+def _diagnose(entry, prev, reason, now):
+    """只存最近一次状态变化的固定原因，不记录原始 URL、异常或逐轮日志。"""
+    if isinstance(prev, dict) and prev.get('last_reason') and (not reason or prev['last_reason'] == reason):
+        entry.update(last_reason=prev['last_reason'], reason_at=prev.get('reason_at'))
+    elif reason:
+        entry.update(last_reason=reason, reason_at=now)
+    return entry
 
 
 class DemandWindow:
@@ -125,6 +141,8 @@ class DemandWindow:
         self.name = downloader_name
         self.read_only = read_only
         self.hours = max(48, hours) if type(hours) in (int, float) and math.isfinite(hours) and hours > 0 else 0
+        grace = getattr(plugin, '_global_tracker_grace_hours', 0)
+        self.grace = grace * INTERVAL if type(grace) is int and 0 < grace <= 2 else 0
         self.entries = {}
         if self.hours:
             data = plugin.get_data(KEY)
@@ -135,6 +153,41 @@ class DemandWindow:
     def _save(self):
         self.plugin.save_data(KEY, {'downloader': self.name, 'hours': self.hours, 'entries': self.entries.copy()})
 
+    def proof(self, hashes):
+        """归零与恢复不能沿用变化前已通过的退种复核。"""
+        changes = []
+        for h in sorted(hashes):
+            entry = self.entries.get(h)
+            if isinstance(entry, dict) and ('zero_since' in entry or 'resumed_at' in entry):
+                changes.append((h, entry.get('zero_since'), entry.get('resumed_at'), self.grace))
+        return changes
+
+    def _continuity(self, prev, row, report, now, valid, paused):
+        """定时采样和临退复核共用。返回能否接续、首次归零时刻、上次中断原因。"""
+        if report.error:
+            return False, None, report.error
+        if not isinstance(prev, dict) or not prev.get('peak'):
+            return False, None, ''
+        if not valid or prev['first'] < row['completion_on']:
+            if prev.get('id') != _identity(row):
+                if not prev.get('subject'):
+                    return False, None, '任务或流量变化'
+                same = prev['subject'] == _identity(row, with_traffic=False)
+                return False, None, '传输计数变化' if same else '任务身份变化'
+            return False, None, '采样间隔过长或记录无效'
+        if prev.get('signal') != report.signal:
+            return False, None, 'Tracker 变化'
+        zero = prev.get('zero_since')
+        if zero is not None and (not self.grace or now - zero > self.grace):
+            return False, None, '人数归零超出宽限期'
+        if paused:
+            return True, zero, 'Tracker 更新中，暂停累计' if report.updating else '有连接，暂停累计'
+        if not report.count:
+            if not self.grace:
+                return False, None, 'Tracker 人数归零'
+            return True, zero or now, '人数暂时归零，暂停累计'
+        return True, zero, ''
+
     def observe(self, rows, qbc, now=None):
         """从任务完成后开始观察，按观察期内的下载人数峰值确定所需时长。"""
         if not self.hours or self.read_only:
@@ -142,31 +195,46 @@ class DemandWindow:
         now = int(time.time() if now is None else now)
         sampled = {}
         for h, row in rows.items():
-            if not h or row.get('hash') != h or not _observable(row, now):
+            if not h or row.get('hash') != h:
+                continue
+            prev = self.entries.get(h)
+            if not _observable(row, now):
+                if isinstance(prev, dict):
+                    sampled[h] = _diagnose({}, prev, activity_reason(row) or '任务状态或传输统计不完整', now)
                 continue
             identity = _identity(row)
-            prev = self.entries.get(h)
-            valid = _valid(prev, identity, now)
+            valid = _valid(prev, identity, now, self.grace)
             connected = bool(activity_reason(row))
             if valid and now - prev['last'] < INTERVAL:
                 # 即使两次整点采样间有过连接，该段时间也不能计入闲置。
-                sampled[h] = dict(prev, paused=prev['paused'] or connected,
-                                  peak=max(prev['peak'], row['num_incomplete']) if prev['peak'] else 0)
+                entry = dict(prev, paused=prev['paused'] or connected,
+                             peak=max(prev['peak'], row['num_incomplete']) if prev['peak'] else 0)
+                sampled[h] = _diagnose(entry, prev, '有连接，暂停累计' if connected else '', now)
                 continue
             try:
                 report = tracker_report(qbc.torrents_trackers(torrent_hash=h), row['num_incomplete'])
             except Exception:
                 report = TrackerReport(error='Tracker 查询失败')
             paused = connected or report.updating
-            # 异常和无人记录只用于限频。两次健康采样之间人数波动时取更严格的观察期。
-            entry = dict(id=identity, signal=report.signal, first=now, last=now, count=1,
+            keep, zero, reason = self._continuity(prev, row, report, now, valid, paused)
+            # 普通无人或异常记录只用于限频。宽限内的人数波动保留本轮峰值。
+            entry = dict(id=identity, subject=_identity(row, with_traffic=False), signal=report.signal,
+                         first=now, last=now, count=1,
                          paused=paused, elapsed=0, peak=report.count)
-            if (valid and prev['peak'] and prev.get('signal') == report.signal
-                    and not report.error and (report.count or paused)):
-                delta = 0 if paused or prev['paused'] else now - prev['last']
+            if keep:
+                if zero is not None:
+                    if report.count and not paused:
+                        # 只有新一轮健康采样可以恢复，归零区间不补计。
+                        entry.update(resumed_at=now, grace_used=self.grace)
+                        reason = '人数恢复，接续观察'
+                    else:
+                        entry.update(zero_since=zero, paused=True)
+                elif 'resumed_at' in prev:
+                    entry.update(resumed_at=prev['resumed_at'], grace_used=prev['grace_used'])
+                delta = 0 if entry['paused'] or prev['paused'] else now - prev['last']
                 entry.update(first=prev['first'], count=prev['count'] + 1,
                              elapsed=prev['elapsed'] + delta, peak=max(prev['peak'], report.count))
-            sampled[h] = entry
+            sampled[h] = _diagnose(entry, prev, reason, now)
         if sampled != self.entries:
             self.entries = sampled
             self._save()
@@ -185,16 +253,19 @@ class DemandWindow:
             except (KeyError, TypeError, AttributeError):
                 report = TrackerReport(error='Tracker 数据不完整')
         paused = bool(active) or report.updating
-        continuous = (not report.error and (report.count or paused) and _valid(prev, _identity(row), now)
-                      and prev['peak'] and prev.get('signal') == report.signal
-                      and prev['first'] >= row['completion_on'])
+        continuous, zero, interruption = self._continuity(
+            prev, row, report, now, _valid(prev, _identity(row), now, self.grace), paused)
         if continuous:
-            prev = dict(prev, paused=prev['paused'] or paused, peak=max(prev['peak'], report.count))
-            if not self.read_only and self.entries[h] != prev:
-                self.entries[h] = prev
-                self._save()
-        elif not self.read_only and isinstance(prev, dict) and prev.get('peak'):
-            del self.entries[h]
+            entry = dict(prev, paused=prev['paused'] or paused, peak=max(prev['peak'], report.count))
+            if zero is not None:
+                entry.pop('resumed_at', None)
+                entry.pop('grace_used', None)
+                entry.update(zero_since=zero, paused=True)
+            prev = _diagnose(entry, prev, interruption, now)
+        elif isinstance(prev, dict) and prev.get('peak'):
+            prev = _diagnose({}, prev, interruption, now)
+        if not self.read_only and self.entries.get(h) != prev:
+            self.entries[h] = prev
             self._save()
         if active or report.error:
             return active or report.error
@@ -205,6 +276,8 @@ class DemandWindow:
         label = f'Tracker 显示 {report.count} 人下载'
         if not self.hours:
             return f'{label}，未启用闲置观察'
+        if zero is not None:
+            return f'{label}，人数回升，等待下一次健康采样'
         peak = prev['peak'] if continuous else report.count
         if peak > 1 and report.count == 1:
             label += f'，本轮峰值 {peak} 人'

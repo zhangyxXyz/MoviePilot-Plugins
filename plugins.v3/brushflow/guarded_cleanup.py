@@ -503,6 +503,7 @@ def execute(plugin, *, dry_run=False, request=None):
     linked = reclaim and getattr(plugin, '_global_iyuu_reclaim', False) is True
 
     hours = getattr(plugin, '_global_stale_demand_hours', 0)
+    tracker_grace = getattr(plugin, '_global_tracker_grace_hours', 0)
     queued = getattr(plugin, '_global_queued_retention_hours', 168)
     window = DemandWindow(plugin, downloader_name, hours=hours, read_only=dry_run or not reclaim)
     if request and (dry_run or not reclaim or not getattr(plugin, '_global_on_demand_cleanup', False)):
@@ -510,6 +511,7 @@ def execute(plugin, *, dry_run=False, request=None):
 
     def active():
         if (hours != getattr(plugin, '_global_stale_demand_hours', 0)
+                or tracker_grace != getattr(plugin, '_global_tracker_grace_hours', 0)
                 or queued != getattr(plugin, '_global_queued_retention_hours', 168)
                 or request and not plugin._global_on_demand_cleanup):
             return False
@@ -614,6 +616,8 @@ def execute(plugin, *, dry_run=False, request=None):
             proof.extend([thresholds, hours, queued, downloader_name, mappings, row['downloaded'], row['uploaded'],
                           row['last_activity'], row['completion_on'], row['name'], row.get('content_path'),
                           row.get('download_path'), row.get('category')])
+            if timing := window.proof(hashes):
+                proof.append(timing)
         digest = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
         return h, digest, identities, evidence
 
@@ -704,6 +708,10 @@ def execute(plugin, *, dry_run=False, request=None):
         if linked:
             observed.update(h for item in shared for h in item['hashes'])
         window.observe({h: rows[h] for h in observed}, qbc, now=time.time())
+    if not dry_run and not request and mode != 'preview':
+        # 只复用定时巡检的完整快照。收益统计不参与资格判断，也不阻断原有清理。
+        from .flow_insights import record
+        record(plugin, downloader_name, rows, files, shared, time.time())
     # 按需观察和定时清理独立，低于水位的常规巡检不能抹掉按需复核。
     report_key = 'guard_admission' if request else 'guard_last_run'
     previous = plugin.get_data(report_key) or {}
@@ -757,10 +765,26 @@ def execute(plugin, *, dry_run=False, request=None):
         return 0
     plugin._manual_capacity = None
     selected = report['groups']
+    recent = {}
+    if reclaim and len(selected) > 1:
+        from .yield_stats import recent_uploads
+        try:
+            recent = recent_uploads(plugin, downloader_name, selected, rows)
+        except (TypeError, KeyError, ValueError, AttributeError, RuntimeError):
+            # 收益缺测时沿用原顺序，复核要求始终相同。
+            pass
+        if recent and not request:
+            def recent_rank(g):
+                return (recent[g.get('main', g['hashes'][0])] / g['bytes'],
+                        max(rows[h]['last_activity'] for h in g['hashes']))
+
+            known = [g for g in selected if g.get('main', g['hashes'][0]) in recent]
+            ranked = iter(sorted(known, key=recent_rank))
+            selected = [next(ranked) if g.get('main', g['hashes'][0]) in recent else g for g in selected]
     if request:
         # 只用两轮独立核验通过的组，先确认足够，再获取候选种子并比对本次 Hash。
         ready = [g for g in selected if time.time() - report['reviewed_since'][g.get('main', g['hashes'][0])] >= REVIEW_GAP_SECONDS]
-        selected = request.select(ready, plan['total_bytes'], rows)
+        selected = request.select(ready, plan['total_bytes'], rows, recent)
         if not selected:
             report['status'] = 'insufficient_verified_space'
         elif not request.validate():
@@ -768,7 +792,7 @@ def execute(plugin, *, dry_run=False, request=None):
             selected = []
         else:
             # 列表的容量常有取整，按原始种子清单重新选择。实际无缺口则直接进入添加复核。
-            selected = request.select(ready, plan['total_bytes'], rows)
+            selected = request.select(ready, plan['total_bytes'], rows, recent)
             if not selected:
                 report['status'] = 'insufficient_verified_space' if request.shortfall else 'target_reached'
         report['shortfall_bytes'] = request.shortfall

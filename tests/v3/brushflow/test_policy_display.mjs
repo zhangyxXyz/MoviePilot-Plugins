@@ -59,13 +59,14 @@ test('settings preserve site-specific criteria and report invalid fields on thei
 test('策略分组从站点和全局配置生成，排队与 Tracker 观察独立', () => {
   const cfg = { global_proxy_delete:true, global_cleanup_mode:'reclaim', global_min_seed_hours:0,
     global_delete_size_range:'410-605', global_inactive_hours:48, global_queued_retention_hours:240,
-    global_stale_demand_hours:52, global_iyuu_reclaim:true, global_iyuu_grace_hours:6 }
+    global_stale_demand_hours:52, global_tracker_grace_hours:2, global_iyuu_reclaim:true, global_iyuu_grace_hours:6 }
   const sections = task => Object.fromEntries(globalDeleteSections(cfg, task).map(s=>[s.title, s.lines.join(' ')]))
   const rules = sections({seed_inactivetime:90})
   assert.match(rules['容量清理'], /605 GiB.*410 GiB/)
   assert.match(rules['保留条件'], /1.5 小时/)
   assert.match(rules['排队保护'], /240 小时/)
   assert.match(rules.Tracker, /52 小时.*168 小时/)
+  assert.match(rules.Tracker, /原有进度最多保留 2 小时/)
   assert.doesNotMatch(rules.Tracker, /240 小时/)
   assert.match(rules['IYUU 辅种'], /6 小时/)
   assert.equal(sections({min_seed_hours:24})['排队保护'], undefined)

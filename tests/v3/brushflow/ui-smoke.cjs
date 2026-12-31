@@ -39,6 +39,21 @@ const data = {
 }
 const api = {
   async get(url) {
+    if (url === 'plugin/BrushFlow/yield') {
+      window.yieldLoads = (window.yieldLoads || 0) + 1
+      if (window.yieldMode === 'fail') return {success:false,message:'读取收益失败'}
+      if (window.yieldMode === 'empty') return {success:true,data:{day:{},week:{},groups:[]}}
+      const day = {hours:24,complete:true,uploaded:3*1024**3,main_uploaded:2*1024**3,
+        aux_uploaded:1024**3,downloaded:1024**3,per_gib:1024**3}
+      const week = {...day,hours:30,complete:false,per_gib:null}
+      const site = '甲站'
+      const groups = [{hash:'a'.repeat(40),hashes:['abcdef'],site,day,week,size:3*1024**3,
+        name:'Episode'.repeat(20),reason:'核验考核',tracker_reason:'单人观察 2/48 小时',
+        low_preview:'上传超过预览阈值',low_candidate:false,eta:1798630000}]
+      return {success:true,data:{sampled_at:1798568555,day,week,groups,sites:[{site,day,week}],
+        days:[{date:'2026-12-30',...day}],low_yield_mib:1,
+        candidates:[{site,enabled:true,usable:6,total:100,peers_positive:6,seeders_positive:80,at:'2026-12-30 01:00:00'}]}}
+    }
     if (url.endsWith('/status')) return {success:true,data:structuredClone(data)}
     const id=url.split('?')[0].split('/').pop()
     if (id==='2' && window.delay) await new Promise(r=>setTimeout(r,300))
@@ -92,11 +107,43 @@ async function main() {
       await text('刷流占用 598.0 GiB').waitFor()
       await fits(page.locator('body'),'工作台')
       assert.equal(await page.getByRole('dialog').count(),0)
+      assert.equal(await page.evaluate(()=>window.yieldLoads),undefined)
+      await button('收益分析').click()
+      const analysis=page.getByRole('dialog',{name:'收益分析'})
+      await analysis.getByText('1 GiB / GiB').waitFor()
+      await text('候选人数覆盖情况').click()
+      await text('甲站 · 有效 6/100').waitFor()
+      await analysis.locator('.yield-group summary').press('Enter')
+      await text('单人观察 2/48 小时').waitFor()
+      await text('上传超过预览阈值').waitFor()
+      await fits(analysis.locator('.yield-body'),'收益分析')
+      await tab('近 7 天').click()
+      await text('样本不足').waitFor()
+      await text('按自然日查看').click()
+      await text('2026-12-30').waitFor()
+      const search=field('搜索站点、名称或哈希')
+      await search.fill('not found')
+      await text('没有符合当前条件的文件组。').waitFor()
+      await search.fill('ABCDEF')
+      await text('样本不足').waitFor()
+      assert.equal(await page.evaluate(()=>window.yieldLoads),1)
+      await page.evaluate(()=>window.yieldMode='fail')
+      await button('刷新收益分析').click()
+      await analysis.getByText('仍显示上次数据。',{exact:false}).waitFor()
+      await page.evaluate(()=>window.yieldMode='empty')
+      await button('重试').click()
+      await text('等待首次采样').waitFor()
+      await button('关闭收益分析').click()
+      await analysis.waitFor({state:'hidden'})
       assert.equal(await button('新建任务').isVisible(),true)
       await button('新建任务').click()
       await tab('选种规则').click()
       const editor=page.locator('.brushflow-editor')
       await editor.getByText('下载器判重',{exact:true}).waitFor()
+      const demand=field('优先选择下载需求高的种子')
+      assert.equal(await demand.isChecked(),false)
+      await text('优先选择下载需求高的种子').click()
+      assert.equal(await demand.isChecked(),true)
       const scope=editor.locator('.v-select').filter({hasText:'Hash 判重范围'})
       await scope.locator('.v-chip').nth(2).waitFor()
       assert.equal(await scope.locator('.v-chip').count(),3)
@@ -152,6 +199,8 @@ async function main() {
       await button('保存设置').click()
       await settings.getByText('Tracker 观察期须为',{exact:false}).waitFor()
       await field('Tracker 观察期（小时）').fill('48')
+      await settings.locator('.v-select').filter({hasText:'Tracker 人数归零后'}).click()
+      await page.getByRole('option',{name:'保留 2 小时'}).click()
       await settings.getByText('多人至少 168 小时',{exact:false}).waitFor()
       await settings.getByText('单人观察 48 小时',{exact:false}).waitFor()
       assert.doesNotMatch(await settings.innerText(),/完成满\s*7\s*天/)
@@ -160,6 +209,8 @@ async function main() {
       await settings.getByText('最低保留期 48 小时').waitFor()
       await button('调整保留期').click()
       assert.equal(await retention.inputValue(),'48')
+      assert.equal(await field('低上传量预览阈值（MiB）').inputValue(),'1')
+      await field('低上传量预览阈值（MiB）').fill('5')
       await fits(page.locator('.flow-settings__body'),'常规')
       await retention.fill('')
       await tab('停滞重试').click()
@@ -191,6 +242,8 @@ async function main() {
       assert.equal(saved.global_min_seed_hours,0)
       assert.equal(saved.global_queued_retention_hours,168)
       assert.equal(saved.global_stale_demand_hours,48)
+      assert.equal(saved.global_tracker_grace_hours,2)
+      assert.equal(saved.global_low_yield_mib,5)
       assert.equal(saved.global_min_retention_hours,72)
       assert.equal(saved.global_retry_limit,4)
       assert.equal(saved.global_iyuu_reclaim,false)

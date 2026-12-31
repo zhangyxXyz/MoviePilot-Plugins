@@ -98,6 +98,7 @@ TASK_CONFIG_FIELDS = (
     "save_path",
     "delete_except_tags",
     "dedupe_hash",
+    "demand_priority",
     "dedupe_downloaders",
     "dedupe_site_id",
     "except_subscribe",
@@ -158,7 +159,7 @@ GLOBAL_LIMIT_FIELDS = (
 STALL_DEFAULTS = {'global_stall_after':'','global_cleanup_mode':'preview','global_cleanup_roots':[],'global_stall_enabled': True, 'global_stall_pause': False, 'global_pause_expired': True, 'global_stall_resume': False, 'global_stall_minutes': 30, 'global_retry_minutes': 120, 'global_retry_limit': 3, 'global_stall_notify': False, 'global_stall_reclaim': False,
                   'global_iyuu_reclaim': False, 'global_iyuu_grace_hours': 0, 'global_min_retention_hours': 48,
                   'global_on_demand_cleanup': False, 'global_queued_retention_hours': 168,
-                  'global_stale_demand_hours': 0}
+                  'global_stale_demand_hours': 0, 'global_tracker_grace_hours': 0, 'global_low_yield_mib': 1}
 
 GLOBAL_DYNAMIC_DELETE_FIELDS = (
     *STALL_DEFAULTS,
@@ -181,6 +182,7 @@ class BrushTaskConfig:
         self.id = str(config.get("id") or uuid.uuid4().hex)
         self.name = str(config.get("name") or "刷流任务").strip()
         self.dedupe_hash = bool(config.get("dedupe_hash", True))
+        self.demand_priority = config.get("demand_priority") is True
         self.dedupe_downloaders = config.get("dedupe_downloaders", [])
         self.dedupe_site_id = bool(config.get("dedupe_site_id", True))
         self.enabled = bool(config.get("enabled", True))
@@ -274,7 +276,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.12.3"
+    plugin_version = "6.13.0"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -304,6 +306,7 @@ class BrushFlow(_PluginBase):
             setattr(self, "_" + key, getattr(parsed, key))
         self._global_delete_lock = threading.Lock()
         self._manual_capacity = None
+        self._next_yield_sample = 0
         self._runtime_lock = threading.Lock()
         self._runtime: Dict[str, dict] = {}
         self._subscribe_infos: Dict[str, List[str]] = {}
@@ -415,6 +418,13 @@ class BrushFlow(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "获取刷流任务总览",
+            },
+            {
+                "path": "/yield",
+                "endpoint": self.get_yield,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取刷流收益与低收益预览",
             },
             {
                 "path": "/settings",
@@ -588,6 +598,11 @@ class BrushFlow(_PluginBase):
     def get_status(self) -> schemas.Response:
         """返回全局设置、任务摘要和前端可选项"""
         return schemas.Response(success=True, data=self._build_status_data())
+
+    def get_yield(self) -> schemas.Response:
+        """只读已保存的采样，打开面板不触发刷流、退种或站点请求。"""
+        from .flow_insights import overview
+        return schemas.Response(success=True, data=overview(self))
 
     @config_serialized
     def update_settings(self, payload: BrushFlowSettingsPayload) -> schemas.Response:
@@ -1529,17 +1544,21 @@ class BrushFlow(_PluginBase):
                 report["reason_counts"]["命中订阅内容"] = report["subscription_excluded"]
         report["candidate_count"] = len(torrents)
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
+        from .selection import coverage, ordered
+        priority = getattr(task, "demand_priority", False)
+        report["demand_counts"] = coverage(torrents)
+        previous_count = self._get_statistic_info(task.id)["count"] if priority else 0
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
 
         def candidates():
             # 直下仍按发布时间排序。每次新增都会改变余量，按最新账本决定是否延后。
             deferred = []
-            for item in torrents:
+            for item in ordered(torrents, priority, lambda: previous_count + report["added_count"]):
                 if item.size and self._may_request_space(task, seeding_size, global_seeding_size, item.size):
                     deferred.append(item)
                 else:
                     yield item
-            # 同一轮剩余配额相同，体积越小缺口越小。同体积优先新发布。
+            # 仍优先最小缺口，同体积保留本轮的选种顺序。
             yield from sorted(deferred, key=lambda item: item.size)
 
         attempted_cleanup = False
@@ -1652,6 +1671,8 @@ class BrushFlow(_PluginBase):
     @staticmethod
     def _torrent_to_task_record(torrent: TorrentInfo, site: Any, task: BrushTaskConfig) -> dict:
         """把站点候选种子转换为可持久化的任务记录"""
+        from .selection import counts
+        peers, seeders = counts(torrent)
         try:
             indexer = SitesHelper().get_indexer(site.domain) or {}
             fields = (indexer.get('browse') or {}).get('fields') or (indexer.get('torrents') or {}).get('fields') or {}
@@ -1669,6 +1690,8 @@ class BrushFlow(_PluginBase):
             "description": torrent.description,
             "page_url": torrent.page_url,
             "date_elapsed": torrent.date_elapsed,
+            "initial_peers": peers,
+            "initial_seeders": seeders,
             "freedate": torrent.freedate,
             "uploadvolumefactor": torrent.uploadvolumefactor,
             "downloadvolumefactor": torrent.downloadvolumefactor,

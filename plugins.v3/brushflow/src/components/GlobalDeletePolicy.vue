@@ -101,6 +101,13 @@ function save() {
           </div>
           <p class="mt-4">带宽阈值只决定是否新增任务。要给单个种子限速，请编辑相应站点的「运行限额」。</p>
           <p v-if="onDemandActive(local)">已开启按需清理。仅刷流容量不足时，会先检查能否安全腾出空间。</p>
+          <VDivider class="my-4" />
+          <h3>收益分析</h3>
+          <div class="flow-retention mt-3">
+            <VTextField v-model.number="local.global_low_yield_mib" type="number" min="0" max="1024" step="1"
+              label="低上传量预览阈值（MiB）" hint="填 0 关闭预览" persistent-hint />
+            <p>按主种和辅种近 24 小时的合计上传量判断。仅在收益分析中预览，不会删除任务或文件。</p>
+          </div>
         </section>
         <section v-else-if="tab === 'capacity'" key="capacity">
           <VSwitch v-model="local.global_proxy_delete" label="启用全局容量清理" color="primary" inset hide-details />
@@ -148,6 +155,12 @@ function save() {
                   label="Tracker 观察期（小时）" hint="填 0 只清理无人下载的任务。开启需至少 48 小时。" persistent-hint />
               </div>
               <p v-if="local.global_stale_demand_hours >= 48" class="mt-3">按观察期内最高下载人数计时。单人观察 {{ local.global_stale_demand_hours }} 小时，多人至少 {{ Math.max(168, local.global_stale_demand_hours) }} 小时。上报正常且无活动满期后，可忽略下载人数。连接中或更新中暂停计时，发生传输或上报失败会重新观察。</p>
+              <div v-if="local.global_stale_demand_hours >= 48" class="flow-retention mt-3">
+                <VSelect v-model="local.global_tracker_grace_hours" :items="[
+                  { title: '不保留', value: 0 }, { title: '保留 1 小时', value: 1 }, { title: '保留 2 小时', value: 2 },
+                ]" label="Tracker 人数归零后" hide-details />
+                <p>下载人数短暂归零时，可保留已观察时长和最高人数。超过所选时长后重新观察。</p>
+              </div>
             </template>
             <details class="mt-4" :open="!canLink">
               <summary>{{ canLink ? '仅预览和仅移除任务时使用的条件' : '其他候选条件' }}</summary>

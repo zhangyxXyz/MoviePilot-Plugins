@@ -3,6 +3,7 @@ import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import TaskEditorDialog from './TaskEditorDialog.vue'
 import GlobalDeletePolicy from './GlobalDeletePolicy.vue'
 import PolicyText from './PolicyText.vue'
+import YieldAnalysis from './YieldAnalysis.vue'
 import {
   admissionText,
   cloneTask,
@@ -71,6 +72,7 @@ const settingsTab = ref('general')
 const settingsError = ref('')
 let detailRequest = 0
 const reportOpen = ref(false)
+const yieldOpen = ref(false)
 const showFiles = ref(false)
 watch(reportOpen, () => {
   showFiles.value = false
@@ -419,7 +421,7 @@ watch(
 onMounted(async () => {
   await loadStatus({ preserveSelection: false })
   refreshTimer = window.setInterval(() => {
-    if (!editorOpen.value && !settingsOpen.value && !deleteDialog.value && !clearDialog.value && document.visibilityState === 'visible') loadStatus()
+    if (!editorOpen.value && !settingsOpen.value && !yieldOpen.value && !deleteDialog.value && !clearDialog.value && document.visibilityState === 'visible') loadStatus()
   }, 30000)
 })
 
@@ -449,11 +451,15 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
         </div>
       </div>
       <div class="brushflow-page__actions">
+        <VBtn prepend-icon="mdi-chart-line" variant="text" color="primary" aria-haspopup="dialog"
+          :aria-expanded="yieldOpen" @click="yieldOpen = true">收益分析</VBtn>
         <VBtn prepend-icon="mdi-tune-variant" variant="tonal" :disabled="loading || saving" @click="openSettings()">全局设置</VBtn>
         <VBtn v-if="tasks.length" prepend-icon="mdi-plus" variant="flat" color="primary" :disabled="saving" @click="openCreateTask">新建任务</VBtn>
         <VBtn v-if="showClose" icon="mdi-close" variant="text" aria-label="关闭" @click="emit('close')" />
       </div>
     </header>
+
+    <YieldAnalysis v-model="yieldOpen" :api="api" :base="pluginBase" />
 
     <VAlert v-if="reportWarnings.length" type="warning" density="compact" variant="tonal">
       {{ reportWarnings.join(' · ') }}

@@ -44,7 +44,7 @@ class SpaceRequest:
     def shortfall(self):
         return max(0, max(self.occupied, self.reserved) + self.size - self.limit)
 
-    def select(self, ready, occupied, rows):
+    def select(self, ready, occupied, rows, recent=None):
         """估算值与实际清单取较大值。比较单组、几组小文件及按闲置排序方案。"""
         self.occupied = occupied
         if not 0 < self.size <= self.limit or not self.shortfall:
@@ -66,11 +66,30 @@ class SpaceRequest:
             return result
 
         pool = sorted(ready, key=rank)
+        def loss(group):
+            return recent.get(group.get('main', group['hashes'][0]))
+
+        # 不改变可释放空间和组数的优先级。只有可比较的等体积组才互换顺序。
+        if recent:
+            sizes = {}
+            for i, group in enumerate(pool):
+                if loss(group) is not None:
+                    sizes.setdefault(group['bytes'], []).append(i)
+            for indices in sizes.values():
+                for i, group in zip(indices, sorted((pool[j] for j in indices), key=loss)):
+                    pool[i] = group
         candidates = [take(pool), take(sorted(pool, key=lambda g: g['bytes']))]
         fits = [g for g in pool if g['bytes'] >= self.shortfall]
         if fits:
             candidates.append([min(fits, key=lambda g: g['bytes'])])
-        selected = min(candidates, key=lambda batch: (sum(g['bytes'] for g in batch), len(batch)))
+        def cost(batch):
+            return sum(g['bytes'] for g in batch), len(batch)
+
+        selected = min(candidates, key=cost)
+        if recent and all(loss(g) is not None for g in selected):
+            ties = [batch for batch in candidates if cost(batch) == cost(selected)
+                    and all(loss(g) is not None for g in batch)]
+            selected = min(ties, key=lambda batch: sum(map(loss, batch)))
         if self.available() + sum(g['bytes'] for g in selected) < self.size:
             return []
         return selected
