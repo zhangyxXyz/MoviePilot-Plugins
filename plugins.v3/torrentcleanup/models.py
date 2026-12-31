@@ -1,6 +1,7 @@
 """清理任务及站点规则的配置合同。"""
 
 import re
+from pathlib import PurePosixPath
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -202,6 +203,146 @@ class CleanupTask(BaseModel):
                     self.observation_gap_hours, self.max_count, int(self.max_gb * 1024**3), self.all_sites)
 
 
+def _directory(path):
+    """目录映射只接受明确的绝对目录。"""
+    value = PurePosixPath(path)
+    if (not value.is_absolute() or len(value.parts) < 2 or '..' in value.parts
+            or '\\' in path or '\x00' in path or path.startswith('//')):
+        raise ValueError('请填写完整的绝对目录，不能映射整个根目录')
+    return str(value)
+
+
+class ReviewMapping(BaseModel):
+    """同一下载器允许配置多对映射，按最长目录前缀匹配。"""
+
+    model_config = ConfigDict(extra='forbid')
+    downloader: str = Field(min_length=1, max_length=100)
+    source: str = Field(max_length=1024)
+    target: str = Field(max_length=1024)
+    temporary: str = Field(default='', max_length=1024)
+
+    @field_validator('source', 'target')
+    @classmethod
+    def directory(cls, value):
+        return _directory(value)
+
+    @field_validator('temporary')
+    @classmethod
+    def temporary_directory(cls, value):
+        return _directory(value) if value else ''
+
+
+class ReviewSettings(BaseModel):
+    """只读巡检与旧版回收各自调度，任何写动作均需单独授权。"""
+
+    model_config = ConfigDict(extra='forbid')
+    downloaders: list[str] = Field(default_factory=list, max_length=30)
+    mappings: list[ReviewMapping] = Field(default_factory=list, max_length=100)
+    all_sites: bool = False
+    site_ids: list[int] = Field(default_factory=list, max_length=100)
+    use_hr: bool = False
+    patrol_enabled: bool = False
+    patrol_cron: str = '15 7,19 * * *'
+    patrol_notify: bool = False
+    pause_minutes: int = Field(default=30, ge=1, le=10080)
+    duplicate_downloader: str = Field(default='', max_length=100)
+    duplicate_auto: bool = Field(default=False, strict=True)
+    duplicate_limit: int = Field(default=5, ge=1, le=20, strict=True)
+    duplicate_max_age_minutes: int = Field(default=120, ge=5, le=360, strict=True)
+    orphan_downloader: str = Field(default='', max_length=100)
+    orphan_roots: list[str] = Field(default_factory=list, max_length=30)
+    orphan_min_retention_hours: int = Field(default=48, ge=0, le=87600, strict=True)
+    orphan_hours: int = Field(default=48, ge=1, le=8760)
+    orphan_limit: int = Field(default=5, ge=1, le=20)
+    orphan_auto: bool = Field(default=False, strict=True)
+    orphan_legacy: bool = Field(default=False, strict=True)
+    orphan_legacy_hashes: list[str] = Field(default_factory=list, max_length=200)
+    orphan_verified_sites: list[int] = Field(default_factory=list, max_length=100)
+    archive_enabled: bool = False
+    archive_cron: str = '35 * * * *'
+    archive_target: str = Field(default='', max_length=100)
+    archive_roots: list[str] = Field(default_factory=list, max_length=30)
+    retire_library: bool = False
+    library_roots: list[str] = Field(default_factory=list, max_length=30)
+    grace_hours: int = Field(default=24, ge=24, le=8760)
+    retire_task: bool = False
+    reclaim_files: bool = False
+    archive_notify: bool = False
+
+    unregistered_enabled: bool = False
+    unregistered_auto: bool = False
+    unregistered_notify: bool = True
+    unregistered_sites: list[int] = Field(default_factory=list, max_length=100)
+    unregistered_cron: str = '45 */6 * * *'
+    unregistered_hours: float = Field(default=6, ge=1, le=720, allow_inf_nan=False)
+    unregistered_limit: int = Field(default=3, ge=1, le=20)
+
+    @field_validator('archive_cron', 'patrol_cron', 'unregistered_cron')
+    @classmethod
+    def schedule(cls, value):
+        CronTrigger.from_crontab(value)
+        return value
+
+    @model_validator(mode='after')
+    def validate_scope(self):
+        self.downloaders = list(dict.fromkeys(s.strip() for s in self.downloaders if s.strip()))
+        self.site_ids = sorted(set(self.site_ids))
+        if any(sid <= 0 for sid in self.site_ids):
+            raise ValueError('请选择有效站点')
+        self.unregistered_sites = sorted(set(self.unregistered_sites))
+        if any(s <= 0 for s in self.unregistered_sites):
+            raise ValueError('失效退种需明确指定站点')
+        if self.unregistered_enabled and (not self.unregistered_sites or
+                not self.all_sites and not set(self.unregistered_sites).issubset(self.site_ids)):
+            raise ValueError('请选择核对范围内的失效退种站点')
+        if (self.patrol_enabled or self.archive_enabled or self.unregistered_enabled) and not self.downloaders:
+            raise ValueError('定时检查前请选择下载器')
+        sources = {(m.downloader, m.source) for m in self.mappings}
+        if len(sources) != len(self.mappings):
+            raise ValueError('同一下载器的映射来源不能重复')
+        if self.archive_enabled and self.archive_target not in self.downloaders:
+            raise ValueError('归档端必须在核对范围内')
+        self.archive_roots = sorted({_directory(p) for p in self.archive_roots})
+        self.library_roots = sorted({_directory(p) for p in self.library_roots})
+        if self.retire_library and (not self.retire_task or not self.archive_roots or not self.library_roots):
+            raise ValueError('需要允许退出旧任务，并分别指定下载目录和媒体库目录')
+        if self.duplicate_downloader and (
+                self.duplicate_downloader not in self.downloaders or self.archive_target not in self.downloaders
+                or self.duplicate_downloader == self.archive_target or not self.use_hr):
+            raise ValueError('重复辅种交接须在巡检范围内选择不同的来源和归档端，并启用 H&R 助手')
+        if self.duplicate_auto and not (self.duplicate_downloader and self.patrol_enabled
+                                        and (self.all_sites or self.site_ids)):
+            raise ValueError('自动交接重复辅种须开启定时巡检并选择来源、归档端和站点范围')
+        self.orphan_roots = sorted({_directory(p) for p in self.orphan_roots})
+        if self.orphan_downloader and (self.orphan_downloader not in self.downloaders
+                                       or self.orphan_downloader == self.archive_target):
+            raise ValueError('遗留辅种只能选择巡检范围内的非归档下载器')
+        self.orphan_legacy_hashes = sorted({h.strip().lower() for h in self.orphan_legacy_hashes})
+        if any(not re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', h) for h in self.orphan_legacy_hashes):
+            raise ValueError('历史辅种须填写完整的种子哈希')
+        self.orphan_verified_sites = sorted(set(self.orphan_verified_sites))
+        if (any(i <= 0 for i in self.orphan_verified_sites)
+                or not self.all_sites and not set(self.orphan_verified_sites).issubset(self.site_ids)):
+            raise ValueError('请选择共用范围内的核验站点')
+        if self.orphan_legacy and not self.orphan_legacy_hashes:
+            raise ValueError('请指定允许核验的历史辅种哈希')
+        if (self.orphan_legacy or self.orphan_verified_sites) and not (self.orphan_downloader and self.use_hr):
+            raise ValueError('历史辅种与核验站点需要指定下载器并启用 H&R 助手')
+        if self.orphan_auto and not (self.orphan_downloader and self.orphan_roots
+                                     and self.use_hr and self.patrol_enabled and (self.all_sites or self.site_ids)):
+            raise ValueError('自动回收遗留辅种须启用定时巡检与 H&R 助手，并指定下载器、站点范围及目录')
+        for root in self.orphan_roots:
+            if any(PurePosixPath(root).is_relative_to(d) or PurePosixPath(d).is_relative_to(root)
+                   for d in self.archive_roots + self.library_roots):
+                raise ValueError('遗留辅种目录不得与归档或媒体库目录重合或嵌套')
+        for root in self.library_roots:
+            if any(PurePosixPath(root).is_relative_to(d) or PurePosixPath(d).is_relative_to(root) for d in self.archive_roots):
+                raise ValueError('媒体库目录和下载目录不能重合或嵌套')
+        if self.reclaim_files and (not self.retire_task or not self.archive_roots):
+            raise ValueError('回收文件需要先允许退出旧任务，并限定旧文件所在的下载目录')
+        return self
+
+
 class SettingsPayload(BaseModel):
     """全局运行开关与站点级规则。"""
 
@@ -209,6 +350,7 @@ class SettingsPayload(BaseModel):
     enabled: bool = False
     show_sidebar: bool = True
     show_preview: bool = True
+    review: ReviewSettings = Field(default_factory=ReviewSettings)
     hr_enabled: bool = False
     hr_downloaders: list[str] = Field(default_factory=list, max_length=30)
     hr_check_minutes: int = Field(default=15, ge=5, le=120)
@@ -220,6 +362,9 @@ class SettingsPayload(BaseModel):
         """拒绝重复站点和可能使任务归属不确定的域名映射。"""
         ids = [v.site_id for v in self.sites]
         hosts = [h for v in self.sites for h in v.tracker_hosts]
+        eligible = {s.site_id for s in self.sites if s.verification == 'nexusphp' and s.tracker_hosts}
+        if self.review.unregistered_enabled and not set(self.review.unregistered_sites) <= eligible:
+            raise ValueError('失效退种只支持已配置完整 Tracker 域名的 NexusPHP 站点')
         if len(ids) != len(set(ids)) or len(hosts) != len(set(hosts)):
             raise ValueError("站点和 Tracker 域名不能重复配置")
         return self

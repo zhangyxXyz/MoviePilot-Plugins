@@ -16,3 +16,12 @@ def test_cleanup_has_no_hr_write_routes_or_events():
     from app.plugins.torrentcleanup import TorrentCleanup
     assert not hasattr(TorrentCleanup,'hr_run')
     assert not hasattr(TorrentCleanup,'hr_download_added')
+
+
+def test_read_public_labels_without_access_to_plugin_config(monkeypatch):
+    def call(plugin, method):
+        assert (plugin, method) == ('HitAndRun', 'protection_tags')
+        return ['确认', '待核验', '旧有保护']
+
+    monkeypatch.setattr(plugin_sdk, 'PluginManager', lambda: SimpleNamespace(run_plugin_method=call))
+    assert protection_tags() == {'确认', '待核验', '旧有保护'}

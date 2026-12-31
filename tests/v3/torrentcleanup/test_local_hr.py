@@ -17,11 +17,11 @@ def test_legacy_local_hr_cannot_bypass_helper_tag(monkeypatch):
     assert any('保护标签' in r for r in decision.reasons)
 
 
-def test_dead_task_does_not_implicitly_protect_hr_labels(monkeypatch):
+def test_dead_task_cannot_override_hr_protection(monkeypatch):
     monkeypatch.setattr(plugin_sdk, "PluginManager", lambda:SimpleNamespace(get_plugin_config=lambda _:{'confirmed_tag':'H&R'}))
     t=Torrent('QB','a'*40,'seed',frozenset({1}),True,True,True,999*3600,999,100,frozenset({'H&R','H&R待核验','辅种'}),True,frozenset(),False)
     row=Snapshot(t,'/test',{},[],client_state='stalledUP',progress=1)
     task=CleanupTask(name='test',downloader='QB',site_ids=[1],mode='conditions',verify_invalid=False,filter_seed=True,min_seed_hours=1,protect_tags=['保留','勿删'])
     engine=Engine(SimpleNamespace(policies={}),lambda _:None,lambda *args:None,lambda:False)
     decision,_=engine.assess(task,row,{}, {})
-    assert decision.eligible
+    assert not decision.eligible

@@ -36,7 +36,9 @@ def reconcile_config(previous, updated, plans, observations):
     old_sites = {s['site_id']: {k: v for k, v in s.items() if k not in timing_fields} for s in previous.get('sites', [])}
     new_sites = {s['site_id']: {k: v for k, v in s.items() if k not in timing_fields} for s in updated.get('sites', [])}
     if (previous.get('enabled', False) != updated.get('enabled', False) or old_sites != new_sites
-            or any(previous.get(k) != updated.get(k) for k in ('hr_enabled', 'hr_downloaders', 'hr_auto_release'))):
+            or any(previous.get(k) != updated.get(k) for k in ('hr_enabled', 'hr_downloaders', 'hr_auto_release'))
+            or any(previous.get('review', {}).get(k) != updated.get('review', {}).get(k)
+                   for k in ('use_hr', 'mappings'))):
         affected = task_ids
     revision = uuid.uuid4().hex if affected else previous.get('revision') or uuid.uuid4().hex
     updated['revision'] = revision

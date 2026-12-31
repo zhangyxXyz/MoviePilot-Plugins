@@ -1,0 +1,76 @@
+"""按需回收仅为本轮已筛选的候选腾出全局配额，不保存下载链接或种子内容。"""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable
+
+
+@contextmanager
+def try_admission(plugin, task):
+    """站点任务已持有自身锁和刷流锁。其他调度可能反向等待，只尝试、不等待。"""
+    acquired = []
+    try:
+        locks = [plugin._global_delete_lock, plugin._config_lock]
+        for lock in locks:
+            if not lock.acquire(blocking=False):
+                yield False
+                return
+            acquired.append(lock)
+        for key in sorted(plugin._task_configs):
+            if key == task.id:
+                continue
+            lock = plugin._task_locks.get(key)
+            if lock is None or not lock.acquire(blocking=False):
+                yield False
+                return
+            acquired.append(lock)
+        yield plugin._get_task_config(task.id) is task
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
+
+
+@dataclass
+class SpaceRequest:
+    reserved: int
+    size: int
+    limit: int
+    validate: Callable[[], bool]
+    available: Callable[[], int]
+    occupied: int = 0
+    reclaimed: int = 0
+    status: str = 'not_ready'
+
+    @property
+    def shortfall(self):
+        return max(0, max(self.occupied, self.reserved) + self.size - self.limit)
+
+    def select(self, ready, occupied, rows):
+        """估算值与实际清单取较大值。比较单组、几组小文件及按闲置排序方案。"""
+        self.occupied = occupied
+        if not 0 < self.size <= self.limit or not self.shortfall:
+            return []
+        if sum(g['bytes'] for g in ready) < self.shortfall:
+            return []
+
+        def rank(group):
+            return (max(rows[h]['last_activity'] for h in group['hashes']),
+                    sum(rows[h]['uploaded'] for h in group['hashes']), group['hashes'])
+
+        def take(pool):
+            result, left = [], self.shortfall
+            for group in pool:
+                result.append(group)
+                left -= group['bytes']
+                if left <= 0:
+                    break
+            return result
+
+        pool = sorted(ready, key=rank)
+        candidates = [take(pool), take(sorted(pool, key=lambda g: g['bytes']))]
+        fits = [g for g in pool if g['bytes'] >= self.shortfall]
+        if fits:
+            candidates.append([min(fits, key=lambda g: g['bytes'])])
+        selected = min(candidates, key=lambda batch: (sum(g['bytes'] for g in batch), len(batch)))
+        if self.available() + sum(g['bytes'] for g in selected) < self.size:
+            return []
+        return selected

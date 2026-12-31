@@ -26,18 +26,21 @@ PACKAGE_BY_GENERATION = {
 
 def _federation_plugin_dirs(root: Path) -> list[Path]:
     """返回具有 Federation 配置或已构建 remoteEntry 的插件目录。"""
+
+    def plugin_root(path: Path) -> Path:
+        # Vite 工程可能在 frontend/ 下，市场索引按 plugins*/<插件名> 登记。
+        return root.joinpath(*path.parent.relative_to(root).parts[:2])
+
     plugin_dirs: set[Path] = set()
     for config in root.glob("plugins*/**/vite.config.*"):
         if "node_modules" in config.parts or not config.is_file():
             continue
         if FEDERATION_CONFIG_PATTERN.search(config.read_text(encoding="utf-8")):
-            plugin_dirs.add(config.parent)
+            plugin_dirs.add(plugin_root(config))
     for remote_entry in root.glob("plugins*/**/remoteEntry.js"):
         if "node_modules" in remote_entry.parts:
             continue
-        relative = remote_entry.relative_to(root)
-        if len(relative.parts) >= 2:
-            plugin_dirs.add(root / relative.parts[0] / relative.parts[1])
+        plugin_dirs.add(plugin_root(remote_entry))
     return sorted(plugin_dirs)
 
 

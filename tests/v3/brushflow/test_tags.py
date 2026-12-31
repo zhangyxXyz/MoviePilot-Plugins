@@ -9,9 +9,12 @@ import threading
 from unittest.mock import MagicMock, PropertyMock, patch
 
 from app.plugins.brushflow import BrushFlow, BrushTaskConfig
+from app.plugins.brushflow.dedupe import content_hashes
 
 
 TORRENT_BYTES = b"d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrstee"
+
+TORRENT_HASH, = content_hashes(TORRENT_BYTES)
 
 
 class FakeSite:
@@ -92,7 +95,7 @@ class TestDownloadTags:
         torrent.title = "测试种子"
         downloader = MagicMock()
         downloader.add_torrent.return_value = True
-        downloader.get_torrent_id_by_tag.return_value = "hash123"
+        downloader.get_torrent_id_by_tag.return_value = TORRENT_HASH
         patch_service, patch_helper = self._mock_qb_environment(plugin, downloader)
         with patch("app.plugins.brushflow.SiteOper") as mock_site_oper, \
              patch_service, patch_helper, patch("app.plugins.brushflow.DownloadChain") as chain:
@@ -101,7 +104,7 @@ class TestDownloadTags:
             result = plugin._BrushFlow__download(torrent)
             assert chain.return_value.download_torrent.call_args.args[0].enclosure == torrent.enclosure
 
-        assert result == "hash123"
+        assert result == TORRENT_HASH
         _, kwargs = downloader.add_torrent.call_args
         assert kwargs["content"] == TORRENT_BYTES
         assert kwargs["tag"][:3] == ["已整理", "刷流", "刷流-聆音"]
@@ -121,7 +124,7 @@ class TestDownloadTags:
         torrent.site = 1
         torrent.title = "测试种子"
         added = MagicMock()
-        added.hashString = "hashxyz"
+        added.hashString = TORRENT_HASH
         downloader = MagicMock()
         downloader.add_torrent.return_value = added
         mock_service = MagicMock()
@@ -137,7 +140,7 @@ class TestDownloadTags:
             result = plugin._BrushFlow__download(torrent)
             assert chain.return_value.download_torrent.call_args.args[0].enclosure == torrent.enclosure
 
-        assert result == "hashxyz"
+        assert result == TORRENT_HASH
         _, kwargs = downloader.add_torrent.call_args
         assert kwargs["content"] == TORRENT_BYTES
         assert kwargs["labels"] == ["已整理", "刷流", "刷流-聆音"]

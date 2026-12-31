@@ -1,6 +1,6 @@
 <script setup>
 import {ref,computed,onMounted,onUnmounted,watch,nextTick} from 'vue'
-import {sources,statuses,dateTime,unwrap,errorText,lines,draft,orderedIds} from './utils'
+import {sources,statuses,dateTime,unwrap,errorText,lines,draft,orderedIds,taskOperations,matchesMedia} from './utils'
 const props=defineProps({api:{type:Object,default:()=>({})},pluginId:{type:String,default:'AutoSubscribe'}})
 const emit=defineEmits(['action'])
 const state=ref({config:{enabled:false,tasks:[]},records:[],runs:[],runtime:{},plans:{},next_runs:{},ranks:{}})
@@ -28,25 +28,42 @@ const settingsOpen=ref(false),settingsDraft=ref({}),deleteOpen=ref(false)
 const base=computed(()=>`plugin/${props.pluginId}`),tasks=computed(()=>state.value.config.tasks)
 const task=computed(()=>tasks.value.find(t=>t.id===selected.value))
 const visibleTasks=computed(()=>tasks.value.filter(t=>!sourceFilter.value||t.source===sourceFilter.value))
-const runtime=computed(()=>state.value.runtime[selected.value]||{})
-const busy=computed(()=>['queued','running'].includes(runtime.value.status))
+const operations=computed(()=>Object.fromEntries(tasks.value.map(t=>[t.id,taskOperations(state.value,t.id)])))
+const current=computed(()=>operations.value[selected.value] || {})
+const busy=computed(()=>!!current.value.active)
+const scan=computed(()=>current.value.scan)
+const preview=computed(()=>current.value.preview)
+const plan=computed(()=>current.value.plan)
+const match=r=>matchesMedia(r,search.value,kindFilter.value)
 const matchesOrigin=(r,taskId='',source='')=>(r.origins||[r]).some(o=>(!taskId||o.task_id===taskId)&&(!source||o.source===source))
-const rows=computed(()=>state.value.records.filter(r=>matchesOrigin(r,selected.value,sourceFilter.value)&&(tab.value!=='pending'||!statusFilter.value||r.status===statusFilter.value)&&(!kindFilter.value||r.media_type===kindFilter.value)&&(!search.value||String(r.title||'').includes(search.value))))
+const rows=computed(()=>state.value.records.filter(r=>matchesOrigin(r,selected.value,sourceFilter.value)&&match(r)))
 const history=computed(()=>rows.value.filter(r=>['subscribed','migrated'].includes(r.status)))
 const completed=computed(()=>rows.value.filter(r=>r.status==='completed'))
-const pending=computed(()=>rows.value.filter(r=>!['subscribed','migrated','completed'].includes(r.status)))
-const displayed=computed(()=>tab.value==='history'?history.value:tab.value==='completed'?completed.value:tab.value==='pending'?pending.value:(state.value.plans[selected.value]?.items||[]))
+const pending=computed(()=>rows.value.filter(r=>!['subscribed','migrated','completed'].includes(r.status)&&(!statusFilter.value||r.status===statusFilter.value)))
+const previewRows=computed(()=>(plan.value?.items||[]).filter(match))
+const displayed=computed(()=>tab.value==='history'?history.value:tab.value==='completed'?completed.value:tab.value==='pending'?pending.value:previewRows.value)
 const paged=computed(()=>displayed.value.slice((page.value-1)*24,page.value*24))
 const runs=computed(()=>state.value.runs.filter(r=>!selected.value||r.task_id===selected.value).slice().reverse())
 const sourceOptions=Object.entries(sources).map(([value,title])=>({value,title}))
 const kindOptions=[{title:'全部',value:'all'},{title:'电影',value:'movie'},{title:'电视剧',value:'tv'},{title:'动漫剧集',value:'anime'}]
+const mediaOptions=[{title:'全部类型',value:''},...kindOptions.filter(x=>x.value!=='all')]
+const statusOptions=[{title:'全部状态',value:''},...Object.entries(statuses).filter(([key])=>!['subscribed','migrated','completed','eligible'].includes(key)).map(([value,title])=>({value,title}))]
+const hasFilters=computed(()=>!!(search.value?.trim()||kindFilter.value||(tab.value==='pending'&&statusFilter.value)))
+function clearFilters(){search.value='';kindFilter.value='';statusFilter.value=''}
 const count=(id)=>state.value.records.filter(r=>matchesOrigin(r,id)&&['subscribed','migrated','completed'].includes(r.status)).length
 let timer
 watch([selected,tab,sourceFilter,statusFilter,kindFilter,search],()=>page.value=1)
+watch(selected,()=>{info.value='';clearFilters();tab.value='history'},{flush:'sync'})
+watch(displayed,list=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(list.length/24)))})
 watch(sourceFilter,()=>{if(task.value && sourceFilter.value && task.value.source!==sourceFilter.value)selected.value=''})
 watch(()=>editing.value.source,(value)=>{if(!editing.value.id&&value==='wish')Object.assign(editing.value,{media_type:'all',min_year:0,min_rating:0,min_votes:0,min_popularity:0,cron:'0,30 * * * *',scan_limit:50,max_add:5})})
-const taskRuntime=id=>state.value.runtime[id]||[...state.value.runs].reverse().find(r=>r.task_id===id)||{}
-const runLabels={running:'正在扫描',queued:'已排队',failed:'最近运行失败',done:'最近运行完成',stopped:'已停止'}
+const taskRuntime=id=>operations.value[id]?.active||operations.value[id]?.scan||{}
+const runLabels={running:'正在扫描',queued:'扫描排队中',failed:'上次扫描失败',done:'上次扫描完成',stopped:'扫描已停止'}
+function taskStatus(id) {
+  const r=taskRuntime(id)
+  if(r.preview)return r.status==='queued'?'预览排队中':'正在预览'
+  return runLabels[r.status]||'等待扫描'
+}
 const taskRule=t=>t.source==='popular'?['订阅人次',`≥ ${t.min_popularity}`]:t.source==='douban'?['豆瓣评分',`≥ ${t.min_rating}`]:t.source==='actor'?['关注演员',t.actors.join('、')||'未设置']:t.source==='wish'?['想看范围',`最近 ${t.wish_days} 天`]:['关注作品',`${t.titles.length} 部作品`]
 async function refresh(silent=false){if(loading.value)return;loading.value=true;try{state.value=unwrap(await props.api.get(`${base.value}/status`));if(!silent)error.value=''}catch(e){error.value=errorText(e)}finally{loading.value=false}}
 async function post(path,payload={}){saving.value=true;error.value='';try{const r=unwrap(await props.api.post(base.value+path,payload));emit('action');await refresh(true);return r}catch(e){error.value=errorText(e);throw e}finally{saving.value=false}}
@@ -54,7 +71,17 @@ function openEditor(t={}){editing.value=draft(t);textActors.value=editing.value.
 async function save(){const t={...editing.value,actors:lines(textActors.value),titles:lines(textTitles.value),rss_urls:textUrls.value.split('\n').map(x=>x.trim()).filter(Boolean)};if(!t.id)delete t.id;try{const r=await post('/tasks',t);selected.value=r.id;editor.value=false;info.value='任务已保存，原有顺序保持不变'}catch{}}
 async function sortTo(from,to){if(saving.value||!from||from===to)return;try{await post('/tasks/order',{ids:orderedIds(tasks.value,from,to)});info.value='任务顺序已保存'}catch{}}
 async function move(id,delta){const i=tasks.value.findIndex(t=>t.id===id),other=tasks.value[i+delta];if(other)await sortTo(id,other.id)}
-async function run(preview){try{await post(`/tasks/${selected.value}/${preview?'preview':'run'}`);tab.value=preview?'preview':'runs';info.value=preview?'预览已排队，不会创建订阅':'扫描已排队'}catch{}}
+async function run(previewOnly){
+  const id=selected.value
+  if(!id||busy.value||saving.value)return
+  info.value=''
+  try{
+    await post(`/tasks/${id}/${previewOnly?'preview':'run'}`)
+    if(selected.value!==id)return
+    clearFilters()
+    tab.value=previewOnly?'preview':'runs'
+  }catch{}
+}
 async function remove(){try{unwrap(await props.api.delete(`${base.value}/tasks/${selected.value}`));deleteOpen.value=false;selected.value='';await refresh();info.value='任务已删除，已有订阅和历史保留'}catch(e){error.value=errorText(e)}}
 async function saveSettings(){try{await post('/settings',settingsDraft.value);settingsOpen.value=false;info.value='设置已保存'}catch{}}
 async function rowAction(row,action){try{await post('/history/'+action,{ids:action==='hide'?(row.record_ids||[row.id]):[row.id]});info.value=action==='hide'?'展示记录已隐藏，去重记录保留':'已加入下轮重试'}catch{}}
@@ -72,32 +99,73 @@ onUnmounted(()=>{clearInterval(timer);sizeObserver?.disconnect()})
     <div class="task-rail-frame"><aside class="task-sidebar"><VSelect v-model="sourceFilter" :items="[{title:'全部来源',value:''},...sourceOptions]" label="来源分类" hide-details density="compact" class="mb-3"/>
       <button class="all-history" :class="{active:!selected}" @click="selected='';tab='history'">全部订阅历史 <span>{{state.records.filter(r=>['subscribed','migrated','completed'].includes(r.status)&&matchesOrigin(r,'',sourceFilter)).length}}</span></button>
       <div class="task-scroll soft-scrollbar" tabindex="0" aria-label="自动订阅任务列表">
-      <div v-for="(t,index) in visibleTasks" :key="t.id" class="task-card" :class="{active:selected===t.id}" draggable="true" @dragstart="dragged=t.id" @dragover.prevent @drop.prevent="sortTo(dragged,t.id);dragged=''" @click="selected=t.id;tab='history'" @keydown.enter="selected=t.id" tabindex="0" role="button" :aria-label="t.name">
+      <div v-for="(t,index) in visibleTasks" :key="t.id" class="task-card" :class="{active:selected===t.id}" draggable="true" @dragstart="dragged=t.id" @dragover.prevent @drop.prevent="sortTo(dragged,t.id);dragged=''" @click="selected=t.id;tab='history'" @keydown.enter.self="selected=t.id;tab='history'" tabindex="0" role="button" :aria-label="t.name">
         <div class="task-heading"><VIcon size="18" class="muted">mdi-drag-vertical</VIcon><strong :title="t.name">{{t.name}}</strong><VChip size="x-small" :color="t.enabled?'success':'default'">{{t.enabled?'启用':'停用'}}</VChip></div>
         <div class="task-tags"><span class="task-pill task-tag-source">{{sources[t.source]}}</span><span class="task-pill task-tag">{{kindOptions.find(k=>k.value===t.media_type)?.title}}</span></div>
         <div class="task-details">
           <div class="task-info-row"><span class="task-pill task-info-label">{{taskRule(t)[0]}}</span><span class="task-pill task-info-value" :title="taskRule(t)[1]">{{taskRule(t)[1]}}</span></div>
           <div class="task-info-row"><span class="task-pill task-info-label">每次新增</span><span class="task-pill task-info-value">最多 {{t.max_add}} 部<span class="task-history-count">历史 {{count(t.id)}} 部</span></span></div>
-          <div class="task-info-row"><span class="task-pill task-info-label">下次运行</span><span class="task-pill time-pill" :class="{'time-pill-empty':!state.next_runs[t.id]}" :title="dateTime(state.next_runs[t.id])">{{state.next_runs[t.id]?dateTime(state.next_runs[t.id]):'未安排'}}</span></div>
-          <div class="task-info-row"><span class="task-pill task-info-label">最近运行</span><span class="task-pill time-pill" :class="{'time-pill-empty':!taskRuntime(t.id).finished_at}" :title="dateTime(taskRuntime(t.id).finished_at)">{{taskRuntime(t.id).finished_at?dateTime(taskRuntime(t.id).finished_at):'暂无记录'}}</span></div>
+          <div class="task-info-row"><span class="task-pill task-info-label">下次扫描</span><span class="task-pill time-pill" :class="{'time-pill-empty':!state.next_runs[t.id]}" :title="dateTime(state.next_runs[t.id])">{{state.next_runs[t.id]?dateTime(state.next_runs[t.id]):'未安排'}}</span></div>
+          <div class="task-info-row"><span class="task-pill task-info-label">上次扫描</span><span class="task-pill time-pill" :class="{'time-pill-empty':!operations[t.id]?.scan?.finished_at}" :title="dateTime(operations[t.id]?.scan?.finished_at)">{{operations[t.id]?.scan?.finished_at?dateTime(operations[t.id]?.scan?.finished_at):'暂无记录'}}</span></div>
         </div>
-        <div class="card-bottom"><span class="run-status" :class="'run-status--'+(taskRuntime(t.id).status||'idle')" :title="taskRuntime(t.id).error||''"><span class="status-dot" aria-hidden="true"/>{{runLabels[taskRuntime(t.id).status]||'等待运行'}}</span><div><VBtn size="x-small" variant="text" icon="mdi-arrow-up" aria-label="上移任务" :disabled="tasks[0]?.id===t.id||saving" @click.stop="move(t.id,-1)"/><VBtn size="x-small" variant="text" icon="mdi-arrow-down" aria-label="下移任务" :disabled="tasks.at(-1)?.id===t.id||saving" @click.stop="move(t.id,1)"/><VBtn size="x-small" variant="text" icon="mdi-pencil" aria-label="编辑任务" @click.stop="openEditor(t)"/></div></div>
+        <div class="card-bottom"><span class="run-status" :class="'run-status--'+(taskRuntime(t.id).status||'idle')" :title="taskRuntime(t.id).error||''"><span class="status-dot" aria-hidden="true"/>{{taskStatus(t.id)}}</span><div><VBtn size="x-small" variant="text" icon="mdi-arrow-up" aria-label="上移任务" :disabled="tasks[0]?.id===t.id||saving" @click.stop="move(t.id,-1)"/><VBtn size="x-small" variant="text" icon="mdi-arrow-down" aria-label="下移任务" :disabled="tasks.at(-1)?.id===t.id||saving" @click.stop="move(t.id,1)"/><VBtn size="x-small" variant="text" icon="mdi-pencil" aria-label="编辑任务" @click.stop="openEditor(t)"/></div></div>
       </div>
       </div>
       <div class="task-create"><VBtn block color="primary" variant="tonal" prepend-icon="mdi-plus" @click="openEditor()">新建任务</VBtn></div>
     </aside></div>
     <main ref="contentElement" class="task-content">
-      <div class="detail-heading"><div><h3>{{task?.name||'全部订阅历史'}}</h3><p class="muted">{{task?`${sources[task.source]}，独立规则和执行周期`:'可按来源、媒体类型和处理状态筛选'}}</p></div><div v-if="task" class="actions"><VBtn variant="tonal" :disabled="busy||saving" @click="run(true)">预览</VBtn><VBtn color="primary" :disabled="busy||saving||!task.enabled||!state.config.enabled" @click="run(false)">立即运行</VBtn><VBtn icon="mdi-pencil" variant="text" aria-label="编辑当前任务" :disabled="busy" @click="openEditor(task)"/><VBtn icon="mdi-delete-outline" variant="text" aria-label="删除任务" :disabled="busy" @click="deleteOpen=true"/></div></div>
-      <VAlert v-if="runtime.error" type="warning" variant="tonal" class="my-2">{{runtime.error}}</VAlert>
-      <VProgressLinear v-if="busy" indeterminate color="primary" class="my-3"/>
-      <VTabs v-model="tab" color="primary"><VTab value="history">订阅历史</VTab><VTab value="completed">已完成</VTab><VTab value="pending">待处理与跳过</VTab><VTab v-if="task" value="preview">预览结果</VTab><VTab value="runs">运行记录</VTab></VTabs>
-      <div v-if="tab!=='runs'" class="filters"><VTextField v-model="search" label="搜索片名" prepend-inner-icon="mdi-magnify" hide-details density="compact"/><VSelect v-model="kindFilter" :items="kindOptions.filter(x=>x.value!=='all')" label="媒体类型" clearable hide-details density="compact"/><VSelect v-if="tab==='pending'" v-model="statusFilter" :items="Object.entries(statuses).map(([value,title])=>({value,title}))" label="处理状态" clearable hide-details density="compact"/></div>
-      <p v-if="tab==='preview'" class="muted my-3">预览只检查条件和已有订阅，不会发起下载。执行时会重新检查。</p>
-      <div v-if="tab==='runs'" class="run-list"><div v-for="(r,i) in runs" :key="i" class="run-row"><strong>{{r.task_name}}</strong><VChip size="small">{{r.preview?'预览':'订阅扫描'}}</VChip><span>{{dateTime(r.started_at)}}</span><span>{{r.error||`扫描 ${r.scanned||0} 部，新增 ${r.added||0} 部`}}</span><span>{{({done:'完成',failed:'失败',stopped:'已停止'})[r.status]||r.status}}</span></div><p v-if="!runs.length" class="empty">暂无运行记录</p></div>
+      <div class="detail-heading"><div><h3>{{task?.name||'全部订阅历史'}}</h3><p class="muted"><template v-if="task">{{sources[task.source]}} · 下次扫描 {{state.next_runs[selected]?dateTime(state.next_runs[selected]):'未安排'}}</template><template v-else>按来源、类型和处理状态筛选</template></p></div><div v-if="task" class="actions"><VBtn variant="tonal" :disabled="busy||saving" @click="run(true)">预览</VBtn><VBtn color="primary" :disabled="busy||saving||!task.enabled||!state.config.enabled" @click="run(false)">立即运行</VBtn><VBtn icon="mdi-pencil" variant="text" aria-label="编辑当前任务" :disabled="busy" @click="openEditor(task)"/><VBtn icon="mdi-delete-outline" variant="text" aria-label="删除任务" :disabled="busy" @click="deleteOpen=true"/></div></div>
+      <div v-if="task && scan?.status==='failed'" class="run-notice" role="status">
+        <div>
+          <div class="notice-heading"><VIcon size="17" color="warning">mdi-alert-circle-outline</VIcon><strong>上次扫描失败</strong><span>{{dateTime(scan.finished_at || scan.started_at)}}</span></div>
+          <div class="notice-reason">{{scan.error || '请查看运行记录'}}</div>
+        </div>
+        <div class="actions">
+          <VBtn size="small" variant="text" @click="tab='runs'">查看记录</VBtn>
+          <VBtn size="small" variant="tonal" color="primary" :disabled="busy||saving" @click="run(true)">仅预览重试</VBtn>
+        </div>
+      </div>
+      <div v-if="busy" role="status" class="small">{{taskStatus(selected)}}<VProgressLinear indeterminate color="primary" class="my-2"/></div>
+      <VTabs v-model="tab" color="primary" show-arrows class="result-tabs">
+        <VTab value="history">订阅历史 <span>{{history.length}}</span></VTab>
+        <VTab value="completed">已完成 <span>{{completed.length}}</span></VTab>
+        <VTab value="pending">待处理与跳过 <span>{{pending.length}}</span></VTab>
+        <VTab v-if="task" value="preview">预览结果 <span v-if="plan">{{previewRows.length}}</span></VTab>
+        <VTab value="runs">运行记录</VTab>
+      </VTabs>
+      <div v-if="tab!=='runs'" class="filters">
+        <VTextField v-model="search" label="搜索片名" prepend-inner-icon="mdi-magnify" clearable hide-details density="compact"/>
+        <VSelect v-model="kindFilter" :items="mediaOptions" label="媒体类型" hide-details density="compact"/>
+        <VSelect v-if="tab==='pending'" v-model="statusFilter" :items="statusOptions" label="处理状态" hide-details density="compact"/>
+      </div>
+      <div v-if="tab==='preview'" class="preview-summary" role="status">
+        <template v-if="current.active?.preview">正在检查候选作品，不会创建订阅。</template>
+        <template v-else-if="plan">
+          <strong>预计新增 {{plan.would_add ?? '—'}} 部</strong>
+          <span>扫描 {{plan.scanned ?? plan.items.length}} 部 · 预览于 {{dateTime(plan.time)}}</span>
+          <span>只读结果，正式运行时重新检查。</span>
+        </template>
+        <template v-else-if="preview?.status==='failed'"><strong class="text-warning">预览失败</strong>{{dateTime(preview.finished_at)}} · {{preview.error}}</template>
+        <template v-else-if="preview?.status==='stopped'">预览已停止，暂无有效结果。</template>
+        <template v-else>点击预览查看候选作品，不会创建订阅。</template>
+      </div>
+      <div v-if="tab==='runs'" class="run-list">
+        <div v-for="(r,i) in runs" :key="i" class="run-row">
+          <VChip size="small" variant="tonal" :color="r.status==='failed'?'error':r.status==='done'?'success':undefined">{{({done:'完成',failed:'失败',stopped:'已停止'})[r.status]||r.status}}</VChip>
+          <span>{{r.preview?'预览':'订阅扫描'}}</span>
+          <span class="muted">{{dateTime(r.started_at)}}</span>
+          <strong v-if="!task">{{r.task_name}}</strong>
+          <span>{{r.error || (r.preview ? `检查 ${r.scanned ?? '—'} 部` : `扫描 ${r.scanned ?? '—'} 部，新增 ${r.added ?? '—'} 部`)}}</span>
+        </div>
+        <p v-if="!runs.length" class="empty">暂无运行记录</p>
+      </div>
       <div v-else class="media-results"><div class="media-grid"><article v-for="r in paged" :key="r.id" class="media-card">
         <div class="poster-wrap"><a class="poster-link" :href="safeLink(r.detail_link)" target="_blank" rel="noopener noreferrer"><img v-if="posterUrl(r.poster)&&!failedPosters.has(r.poster)" class="auto-poster-image" :src="posterUrl(r.poster)" :alt="r.title||'影视海报'" loading="lazy" @error="failedPosters.add(r.poster)"/><div v-else class="poster-placeholder"><VIcon size="36">mdi-movie-outline</VIcon><span>暂无海报</span></div></a><span class="poster-status" :class="{positive:['subscribed','migrated','completed','eligible'].includes(r.status)}">{{statuses[r.status]||r.status}}</span><span v-if="r.douban_rating||r.tmdb_rating" class="poster-rating">{{r.douban_rating?'豆瓣':'TMDB'}} {{r.douban_rating||r.tmdb_rating}}</span></div>
         <div class="media-body"><strong :title="r.title">{{r.title||'待识别作品'}}</strong><div class="media-meta"><span>{{r.year||'年份待确认'}}{{r.season?` · 第 ${r.season} 季`:''}}</span><span v-if="r.popularity">{{r.popularity}} 人订阅</span></div><p v-if="!['subscribed','migrated','completed'].includes(r.status)" class="media-reason" :title="r.reason">{{r.reason}}</p><div class="media-footer"><span class="media-origin" :title="`${r.task_name} · ${r.legacy_time||dateTime(r.time)}`">{{task?.name||(r.task_name==='迁移历史'?sources[r.source]:(r.task_name||sources[r.source]))}}</span><div v-if="tab!=='preview'" class="media-actions"><VBtn v-if="['retry','waiting','filtered','limited'].includes(r.status)" size="x-small" variant="text" icon="mdi-refresh" aria-label="下轮重试" @click="rowAction(r,'retry')"/><VBtn size="x-small" variant="text" icon="mdi-eye-off-outline" aria-label="隐藏记录" @click="rowAction(r,'hide')"/></div></div></div>
-      </article></div><p v-if="!displayed.length" class="empty">{{tab==='preview'?'点击预览，查看当前规则会选中哪些作品':'暂无记录'}}</p><VPagination v-if="displayed.length>24" v-model="page" :length="Math.ceil(displayed.length/24)" :total-visible="5"/></div>
+      </article></div><div v-if="!displayed.length && (tab!=='preview'||plan)" class="empty">
+        <template v-if="hasFilters">没有匹配的作品 <VBtn size="small" variant="text" @click="clearFilters">清空筛选</VBtn></template>
+        <template v-else>{{tab==='preview'?'本次预览没有候选作品':'暂无记录'}}</template>
+      </div><VPagination v-if="displayed.length>24" v-model="page" :length="Math.ceil(displayed.length/24)" :total-visible="5"/></div>
     </main>
   </div>
   <VDialog v-model="editor" max-width="820" scrollable><VCard class="task-editor"><VCardTitle>{{editing.id?'编辑任务':'新建任务'}}</VCardTitle><VCardText class="task-editor-body"><VAlert v-if="error" type="error" variant="tonal" class="mb-3">{{error}}</VAlert><VTextField v-model="editing.name" label="任务名称"/><div class="form-grid"><VSelect v-model="editing.source" :items="sourceOptions" label="来源" :disabled="!!editing.id"/><VSelect v-model="editing.media_type" :items="kindOptions" label="媒体类型"/><VTextField v-model="editing.cron" label="执行周期" hint="Cron 表达式，例如 0 9 * * * 表示每天 9 点" persistent-hint/><VSwitch v-model="editing.enabled" label="启用任务" color="primary"/></div>
@@ -120,7 +188,53 @@ onUnmounted(()=>{clearInterval(timer);sizeObserver?.disconnect()})
 
 .task-pill{display:inline-block;justify-self:start;max-width:100%;min-width:0;padding:2px 8px;border-radius:999px;background:rgba(var(--v-theme-primary),.09);border:1px solid rgba(var(--v-theme-primary),.12);color:rgb(var(--v-theme-on-surface));font-size:11px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
-.task-tags{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}.task-tag{background:rgba(var(--v-theme-on-surface),.04);color:rgba(var(--v-theme-on-surface),.65)}.task-tag-source{background:rgba(var(--v-theme-primary),.1);color:rgb(var(--v-theme-primary))}.task-details{display:grid;gap:4px;margin-top:6px}.task-info-row{display:grid;grid-template-columns:64px minmax(0,1fr);align-items:center;gap:6px;min-height:24px}.task-info-label{background:rgba(var(--v-theme-on-surface),.04);border-color:rgba(var(--v-theme-on-surface),.07);color:rgba(var(--v-theme-on-surface),.6)}.task-info-value{font-variant-numeric:tabular-nums}.task-history-count{margin-left:6px;padding-left:6px;border-left:1px solid rgba(var(--v-theme-on-surface),.15);color:rgba(var(--v-theme-on-surface),.6)}.time-pill{font-variant-numeric:tabular-nums}.time-pill.time-pill-empty{opacity:.5;background:rgba(var(--v-theme-on-surface),.04);border-color:rgba(var(--v-theme-on-surface),.08)}.run-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:rgba(var(--v-theme-on-surface),.55)}.status-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}.run-status--done{color:rgb(var(--v-theme-success))}.run-status--failed{color:rgb(var(--v-theme-error))}.run-status--running{color:rgb(var(--v-theme-info))}.run-status--queued{color:rgb(var(--v-theme-warning))}
+.task-tags{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}.task-tag{background:rgba(var(--v-theme-on-surface),.04);color:rgba(var(--v-theme-on-surface),.65)}.task-tag-source{background:rgba(var(--v-theme-primary),.1);color:rgb(var(--v-theme-primary))}.task-details{display:grid;gap:4px;margin-top:6px}.task-info-row{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;gap:6px;min-height:20px}.task-details .task-pill{border:0;background:transparent;font-size:12px;padding:0}.task-details .task-info-label{color:rgba(var(--v-theme-on-surface),.65)}.task-info-value{font-variant-numeric:tabular-nums}.task-history-count{margin-left:6px;padding-left:6px;border-left:1px solid rgba(var(--v-theme-on-surface),.15);color:rgba(var(--v-theme-on-surface),.6)}.time-pill{font-variant-numeric:tabular-nums}.time-pill.time-pill-empty{opacity:.6}.run-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:rgba(var(--v-theme-on-surface),.55)}.status-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}.run-status--done{color:rgb(var(--v-theme-success))}.run-status--failed{color:rgb(var(--v-theme-error))}.run-status--running{color:rgb(var(--v-theme-info))}.run-status--queued{color:rgb(var(--v-theme-warning))}
 
-.auto-workbench{padding:20px;max-width:1600px;margin:auto;color:rgb(var(--v-theme-on-surface))}.toolbar,.detail-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}.toolbar h2{font-size:24px}.muted{opacity:.65}.small{font-size:12px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:24px;height:auto;min-height:0}aside{min-width:0}.all-history{width:100%;text-align:left;border:1px solid rgba(var(--v-theme-on-surface),.12);padding:14px;border-radius:10px;margin-bottom:12px;display:flex;justify-content:space-between}.task-card{border:1px solid rgba(var(--v-theme-on-surface),.12);border-radius:12px;padding:14px;margin-bottom:12px;cursor:pointer;background:rgb(var(--v-theme-surface));transition:border-color .2s}.task-card.active,.all-history.active{border-color:rgb(var(--v-theme-primary));background:rgba(var(--v-theme-primary),.06)}.task-heading{display:flex;align-items:center;gap:6px}.task-heading strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.card-bottom{display:flex;justify-content:space-between;align-items:center;margin-top:8px}.filters{display:flex;gap:12px;margin:18px 0}.filters>*{flex:1;min-width:0}.media-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:16px}.media-card{border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:12px;overflow:hidden;background:rgb(var(--v-theme-surface))}.media-body{padding:10px 12px}.media-body>strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:1.4;font-size:14px;min-height:0}.media-body p{margin:3px 0 0}.poster-wrap{position:relative;aspect-ratio:4/5;background:rgba(var(--v-theme-on-surface),.05);overflow:hidden}.poster-link{display:block;position:absolute;inset:0}.auto-poster-image{display:block;width:100%;height:100%;object-fit:cover;opacity:1}.poster-placeholder{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;opacity:.5;font-size:12px}.poster-status{position:absolute;top:9px;left:9px;background:rgba(20,25,35,.83);color:#fff;border-radius:6px;padding:4px 7px;font-size:11px}.poster-status.positive{background:rgba(28,99,75,.9)}.poster-rating{position:absolute;bottom:9px;right:9px;border-radius:6px;background:rgba(0,0,0,.75);color:#ffe6a0;padding:4px 7px;font-size:12px}.media-meta{display:flex;gap:6px;justify-content:space-between;font-size:11px;opacity:.65;margin:8px 0 0;line-height:1.4}.media-reason{font-size:11px;opacity:.65;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.media-footer{display:flex;gap:5px;align-items:center;justify-content:space-between;margin-top:0;line-height:1.4}.media-origin{display:inline-block;min-width:0;max-width:100%;margin-left:-7px;padding:2px 6px;border-radius:999px;background:rgba(var(--v-theme-primary),.09);border:1px solid rgba(var(--v-theme-primary),.12);color:rgb(var(--v-theme-on-surface));font-size:11px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.poster{background:rgba(var(--v-theme-on-surface),.05)}.poster-placeholder{height:100%;display:grid;place-items:center}.media-actions{display:flex;justify-content:flex-end;flex-shrink:0}.media-actions :deep(.v-btn){width:24px;height:24px}.empty{text-align:center;padding:70px 20px;opacity:.55}.run-row{display:flex;gap:12px;flex-wrap:wrap;padding:16px 0;border-bottom:1px solid rgba(var(--v-theme-on-surface),.1);font-size:13px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px 20px}.task-editor-body{display:flex;flex-direction:column;gap:24px;padding-top:24px!important}.task-editor-body>*{flex-shrink:0}.task-editor-body>:deep(.v-input),.form-grid>:deep(.v-input){min-width:0}.task-editor :deep(.v-field){--v-input-control-height:56px;min-height:56px}.task-editor :deep(.v-field__input){min-height:56px}.task-editor :deep(.v-input__details){padding-top:8px;line-height:1.5}.task-editor :deep(.v-card-actions){gap:12px;padding:16px 24px}.task-editor :deep(.v-card-actions .v-btn){min-height:40px;min-width:80px}main{min-width:0}.detail-heading p{font-size:13px;margin-top:4px}@media(max-width:850px){.layout{grid-template-columns:1fr}.toolbar,.detail-heading{align-items:flex-start;flex-direction:column}.layout{height:auto}.task-rail-frame{height:clamp(320px,60dvh,520px);min-height:320px}.task-content{min-height:0}.task-card{width:100%;flex-shrink:0}.all-history{width:100%}.filters{flex-wrap:wrap}.form-grid{grid-template-columns:1fr}.auto-workbench{padding:12px}.media-grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}}
+.auto-workbench{padding:20px;max-width:1600px;margin:auto;color:rgb(var(--v-theme-on-surface))}.toolbar,.detail-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}.toolbar h2{font-size:24px}.muted{opacity:.65}.small{font-size:12px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:24px;height:auto;min-height:0}aside{min-width:0}.all-history{width:100%;text-align:left;border:1px solid rgba(var(--v-theme-on-surface),.12);padding:14px;border-radius:10px;margin-bottom:12px;display:flex;justify-content:space-between}.task-card{border:1px solid rgba(var(--v-theme-on-surface),.12);border-radius:12px;padding:14px;margin-bottom:12px;cursor:pointer;background:rgb(var(--v-theme-surface));transition:border-color .2s}.task-card.active,.all-history.active{border-color:rgb(var(--v-theme-primary));background:rgba(var(--v-theme-primary),.06)}.task-heading{display:flex;align-items:center;gap:6px}.task-heading strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.card-bottom{display:flex;justify-content:space-between;align-items:center;margin-top:8px}.filters{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}.filters>*{flex:1 1 130px;min-width:0}.filters>*:first-child{flex:3 1 200px}.media-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:16px}.media-card{border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:12px;overflow:hidden;background:rgb(var(--v-theme-surface))}.media-body{padding:10px 12px}.media-body>strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:1.4;font-size:14px;min-height:0}.media-body p{margin:3px 0 0}.poster-wrap{position:relative;aspect-ratio:4/5;background:rgba(var(--v-theme-on-surface),.05);overflow:hidden}.poster-link{display:block;position:absolute;inset:0}.auto-poster-image{display:block;width:100%;height:100%;object-fit:cover;opacity:1}.poster-placeholder{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;opacity:.5;font-size:12px}.poster-status{position:absolute;top:9px;left:9px;background:rgba(20,25,35,.83);color:#fff;border-radius:6px;padding:4px 7px;font-size:11px}.poster-status.positive{background:rgba(28,99,75,.9)}.poster-rating{position:absolute;bottom:9px;right:9px;border-radius:6px;background:rgba(0,0,0,.75);color:#ffe6a0;padding:4px 7px;font-size:12px}.media-meta{display:flex;gap:6px;justify-content:space-between;font-size:11px;opacity:.65;margin:8px 0 0;line-height:1.4}.media-reason{font-size:11px;opacity:.65;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.media-footer{display:flex;gap:5px;align-items:center;justify-content:space-between;margin-top:0;line-height:1.4}.media-origin{display:inline-block;min-width:0;max-width:100%;margin-left:-7px;padding:2px 6px;border-radius:999px;background:rgba(var(--v-theme-primary),.09);border:1px solid rgba(var(--v-theme-primary),.12);color:rgb(var(--v-theme-on-surface));font-size:11px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.poster{background:rgba(var(--v-theme-on-surface),.05)}.poster-placeholder{height:100%;display:grid;place-items:center}.media-actions{display:flex;justify-content:flex-end;flex-shrink:0}.media-actions :deep(.v-btn){width:24px;height:24px}.empty{text-align:center;padding:70px 20px;opacity:.55}.run-row{display:flex;align-items:center;overflow-wrap:anywhere;gap:12px;flex-wrap:wrap;padding:16px 0;border-bottom:1px solid rgba(var(--v-theme-on-surface),.1);font-size:13px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px 20px}.task-editor-body{display:flex;flex-direction:column;gap:24px;padding-top:24px!important}.task-editor-body>*{flex-shrink:0}.task-editor-body>:deep(.v-input),.form-grid>:deep(.v-input){min-width:0}.task-editor :deep(.v-field){--v-input-control-height:56px;min-height:56px}.task-editor :deep(.v-field__input){min-height:56px}.task-editor :deep(.v-input__details){padding-top:8px;line-height:1.5}.task-editor :deep(.v-card-actions){gap:12px;padding:16px 24px}.task-editor :deep(.v-card-actions .v-btn){min-height:40px;min-width:80px}main{min-width:0}.detail-heading p{font-size:13px;margin-top:4px}@media(max-width:850px){.layout{grid-template-columns:1fr}.toolbar,.detail-heading{align-items:flex-start;flex-direction:column}.layout{height:auto}.task-rail-frame{height:clamp(320px,60dvh,520px);min-height:320px}.task-content{min-height:0}.task-card{width:100%;flex-shrink:0}.all-history{width:100%}.filters{flex-wrap:wrap}.form-grid{grid-template-columns:1fr}.auto-workbench{padding:12px}.media-grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}}
+
+/* 区分上次正式运行和本次预览，保持标题和操作在窄列可读。 */
+.detail-heading { flex-wrap: wrap; gap: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
+.run-notice, .preview-summary, .notice-heading { display:flex; align-items:center; flex-wrap:wrap; }
+.run-notice, .preview-summary {
+  font-size: .8125rem;
+  line-height: 1.55;
+  gap: 6px 14px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+}
+.run-notice {
+  justify-content: space-between;
+  background: rgba(var(--v-theme-warning),.065);
+  border: 1px solid rgba(var(--v-theme-warning),.23);
+}
+.notice-heading { gap: 2px 6px; }
+.notice-heading span { color: rgba(var(--v-theme-on-surface),.7); font-variant-numeric:tabular-nums; }
+.notice-reason { margin-inline-start: 23px; }
+.preview-summary { background: rgba(var(--v-theme-primary),.07); }
+.result-tabs span:not([class]) {
+  font-size: .75rem;
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding-inline: 6px;
+  border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface),.06);
+  font-variant-numeric: tabular-nums;
+}
+@media(max-width:850px) {
+  .layout { grid-template-columns:minmax(0,1fr); }
+  .task-rail-frame { height:clamp(310px,46dvh,400px);min-height:310px; }
+  .task-card,.all-history { padding:10px 12px; margin-bottom:8px; }
+  .task-create { padding-top:6px; }
+  .toolbar,.detail-heading { flex-direction:row;flex-wrap:wrap; }
+  .toolbar .muted { display:none; }
+  .run-row { gap:6px 10px; }
+  .actions { gap:4px; }
+  .run-notice { padding:10px; }
+  .run-notice .actions { margin-inline-start:auto; }
+  .media-grid { gap:12px; grid-template-columns:repeat(auto-fill,minmax(min(100%,132px),1fr)); }
+  .media-body { padding:8px; }
+  .media-origin { margin-left:0; }
+}
 </style>

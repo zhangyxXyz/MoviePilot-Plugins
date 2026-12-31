@@ -14,12 +14,15 @@ RELEASE_WORKFLOW = REPO_ROOT / ".github/workflows/release.yml"
 PRE_PUSH = REPO_ROOT / ".githooks/pre-push"
 
 
-def _fixture(tmp_path: Path, css: str, *, shared: bool = False) -> Path:
+def _fixture(
+    tmp_path: Path, css: str, *, shared: bool = False, nested: bool = False
+) -> Path:
     """创建一个最小联邦插件及其构建产物。"""
     plugin_dir = tmp_path / "plugins.v3/example"
-    assets_dir = plugin_dir / "dist/assets"
+    project_dir = plugin_dir / "frontend" if nested else plugin_dir
+    assets_dir = project_dir / "dist/assets"
     assets_dir.mkdir(parents=True)
-    (plugin_dir / "vite.config.js").write_text(
+    (project_dir / "vite.config.js").write_text(
         "import federation from '@originjs/vite-plugin-federation'\n"
         "export default { plugins: [federation({ name: 'Example' })] }\n",
         encoding="utf-8",
@@ -74,6 +77,44 @@ def test_checker_rejects_global_vuetify_selector(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "未限定作用域" in result.stdout
     assert ".v-card" in result.stdout
+
+
+def test_nested_frontend_uses_owning_plugin_registration(tmp_path: Path) -> None:
+    """嵌套工程使用上层插件的登记，主题条件只作用于带组件标记的元素。"""
+    root = _fixture(
+        tmp_path,
+        ":is(html[data-theme='transparent']) .panel[data-v-abcd1234] { color: red }",
+        nested=True,
+    )
+
+    result = _run_checker(root)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nested_frontend_checks_host_selectors_once(tmp_path: Path) -> None:
+    """有配置和构建入口的嵌套工程仍拦截全局样式，且只报告一次。"""
+    root = _fixture(
+        tmp_path, "html[data-theme='transparent'] .panel { color: red }", nested=True
+    )
+
+    result = _run_checker(root)
+
+    assert result.returncode == 1
+    assert result.stdout.count("未限定作用域") == 1
+    assert "未在" not in result.stdout
+
+
+def test_nested_frontend_checks_registration_before_build(tmp_path: Path) -> None:
+    """只有嵌套配置时也必须检查所属插件，不能因缺少构建入口而漏检。"""
+    root = _fixture(tmp_path, ".panel { color: red }", nested=True)
+    (root / "plugins.v3/example/frontend/dist/assets/remoteEntry.js").unlink()
+    (root / "package.v3.json").write_text("{}", encoding="utf-8")
+
+    result = _run_checker(root)
+
+    assert result.returncode == 1
+    assert "plugins.v3/example: 未在 package.v3.json 中登记" in result.stdout
 
 
 def test_checker_rejects_shared_vuetify_stylesheet(tmp_path: Path) -> None:

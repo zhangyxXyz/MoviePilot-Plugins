@@ -40,7 +40,9 @@ export const taskDefaults = {
   save_path: null,
   delete_except_tags: null,
   dedupe_hash: true,
+  dedupe_downloaders: [],
   dedupe_site_id: true,
+  allow_stall_pause: false,
   except_subscribe: true,
   proxy_delete: false,
   del_no_free: null,
@@ -73,7 +75,6 @@ export function normalizeTask(task) {
     'maxdlspeed',
     'maxdlcount',
     'site_ratio_target',
-    'min_seed_hours',
     'seed_time',
     'hr_seed_time',
     'hr_seed_ratio',
@@ -103,6 +104,7 @@ export function normalizeTask(task) {
     const value = result[key] === '' || result[key] === null ? null : Number(result[key])
     result[key] = value === 0 && key !== 'hr_seed_ratio' ? null : value
   })
+  result.min_seed_hours = seedHours(result.min_seed_hours)
   optionalText.forEach(key => {
     result[key] = String(result[key] || '').trim() || null
   })
@@ -113,15 +115,197 @@ export function normalizeTask(task) {
   return result
 }
 
+const defaultRetention = 48
+const defaultQueuedHours = 168
+const retentionError = '最低保留期须为 0 至 87600 的整数，填 0 关闭。'
+const queueError = '排队主种的保留时长须为 0 至 87600 的整数，填 0 始终保留。'
+const demandError = 'Tracker 观察期须为 48 至 87600 的整数，填 0 关闭。'
+
+// 只有用户明确填写 0 才取消累计做种要求，空白保留继承语义。
+function seedHours(value) {
+  if (value == null || value === '') return null
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return NaN
+  return Number(value)
+}
+
+function reclaimPeriods(settings) {
+  const queued = retentionHours(settings.global_queued_retention_hours === undefined
+    ? defaultQueuedHours : settings.global_queued_retention_hours)
+  const stale = retentionHours(settings.global_stale_demand_hours === undefined ? 0 : settings.global_stale_demand_hours)
+  const grace = retentionHours(settings.global_iyuu_grace_hours === undefined ? 0 : settings.global_iyuu_grace_hours)
+  const error = grace == null && iyuuReclaimActive(settings) ? '辅种观察期须为 0 至 87600 的整数' : queued == null ? queueError : stale == null || (stale > 0 && stale < 48) ? demandError : null
+  return { queued, stale, grace, error }
+}
+
+// 只有明确填写 0 才能关闭保留期，避免把清空输入框当作关闭。
+function retentionHours(value = defaultRetention) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null
+  const hours = Number(value)
+  return Number.isInteger(hours) && hours >= 0 && hours <= 87600 ? hours : null
+}
+
+export function retentionLabel(value) {
+  const hours = retentionHours(value)
+  if (hours == null) return '待修正'
+  return hours === 0 ? '已关闭' : `${hours} 小时`
+}
+
+/** 计数以本轮汇总为准。旧报告、部分核验失败的组可能没有任务明细。 */
+export function capacitySkipGroups({ skipped, skip_details: details } = {}) {
+  const groups = new Map()
+  for (const [reason, value] of Object.entries(skipped || {})) {
+    const count = Number(value)
+    if (Number.isInteger(count) && count > 0) groups.set(reason, { reason, count, items: [] })
+  }
+  const label = (name, hash) => [name, typeof hash === 'string' && hash.slice(0, 8)].filter(Boolean).join(' · ')
+  for (const detail of Array.isArray(details) ? details : []) {
+    const group = groups.get(detail?.reason)
+    if (!group || group.items.length >= group.count) continue
+    const main = label(detail.name, detail.hash)
+    const member = label(detail.member_name, detail.member_hash)
+    if (main || member) group.items.push({ main, member, progress: detail.progress || '' })
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count)
+}
+
+/** 只复制设置项，避免提交运行报告或把表单改动写回实时状态。 */
+export function settingsFromStatus(status = {}) {
+  const globals = Object.fromEntries(Object.entries(status).filter(([key]) => key.startsWith('global_') && key !== 'global_iyuu_exempt_sites'))
+  return {
+    ...globals,
+    global_cleanup_roots: Array.isArray(status.global_cleanup_roots) ? [...status.global_cleanup_roots] : [],
+    global_stall_reclaim: status.global_stall_reclaim === true,
+    global_iyuu_reclaim: iyuuReclaimActive(status),
+    global_iyuu_grace_hours: status.global_iyuu_grace_hours ?? 0,
+    global_on_demand_cleanup: onDemandActive(status),
+    global_queued_retention_hours: status.global_queued_retention_hours ?? defaultQueuedHours,
+    global_stale_demand_hours: status.global_stale_demand_hours ?? 0,
+    global_cleanup_mode: status.global_cleanup_mode || 'preview',
+    global_stall_after: status.global_stall_after || '',
+    global_stall_enabled: status.global_stall_enabled ?? true,
+    global_stall_pause: status.global_stall_pause ?? false,
+    global_pause_expired: status.global_pause_expired ?? true,
+    global_stall_resume: status.global_stall_resume ?? false,
+    global_stall_minutes: status.global_stall_minutes ?? 30,
+    global_retry_minutes: status.global_retry_minutes ?? 120,
+    global_retry_limit: status.global_retry_limit ?? 3,
+    global_stall_notify: status.global_stall_notify ?? false,
+    enabled: Boolean(status.enabled),
+    show_sidebar_nav: status.show_sidebar_nav !== false,
+    global_min_retention_hours: status.global_min_retention_hours ?? defaultRetention,
+    global_min_seed_hours: status.global_min_seed_hours ?? null,
+    global_inactive_hours: status.global_inactive_hours ?? null,
+    global_seed_ratio: status.global_seed_ratio ?? null,
+    global_seed_size: status.global_seed_size ?? null,
+    global_download_time: status.global_download_time ?? null,
+    global_seed_avgspeed: status.global_seed_avgspeed ?? null,
+    global_hr_seed_time: status.global_hr_seed_time ?? null,
+    global_del_no_free: Boolean(status.global_del_no_free),
+    global_delete_except_tags: status.global_delete_except_tags ?? "MOVIEPILOT,H&R",
+    global_hr_guard_enabled: status.global_hr_guard_enabled ?? false,
+    global_hr_tags: status.global_hr_tags ?? "",
+    global_disksize: status.global_disksize ?? null,
+    global_maxdlcount: status.global_maxdlcount ?? null,
+    global_maxupspeed: status.global_maxupspeed ?? null,
+    global_maxdlspeed: status.global_maxdlspeed ?? null,
+    global_proxy_delete: Boolean(status.global_proxy_delete),
+    global_delete_size_range: status.global_delete_size_range ?? null,
+  }
+}
+
+export function canReclaimStalls(settings) {
+  const limit = Number(settings.global_retry_limit)
+  return settings.global_stall_enabled === true && settings.global_stall_pause === true
+    && settings.global_stall_resume === true && Number.isInteger(limit) && limit > 0 && limit <= 20
+}
+
+export function validCleanupRoots(roots) {
+  return Array.isArray(roots) && roots.length > 0 && roots.every(path =>
+    typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\0')
+    && !path.split('/').includes('..') && path.split('/').some(part => part.trim() && part !== '.'))
+}
+
+export function strictCapacityMode(settings) {
+  return settings.global_cleanup_mode === 'reclaim'
+}
+
+export function iyuuReclaimActive(settings) {
+  return settings.global_proxy_delete === true && strictCapacityMode(settings) && settings.global_iyuu_reclaim === true
+}
+
+export function onDemandActive(settings) {
+  const cap = Number(settings.global_disksize)
+  return settings.global_proxy_delete === true && strictCapacityMode(settings)
+    && Number.isFinite(cap) && cap > 0 && settings.global_on_demand_cleanup === true
+}
+
+export const capacityModes = [
+  { title: '仅预览', value: 'preview' },
+  { title: '仅移除任务，保留文件', value: 'retire' },
+  { title: '移除任务并回收文件', value: 'reclaim' },
+]
+
+export function capacityModeLabel(settings) {
+  if (!settings.global_proxy_delete) return '关闭'
+  return capacityModes.find(mode => mode.value === settings.global_cleanup_mode)?.title || '仅预览'
+}
+
+export function stallReportText(last = {}) {
+  if (!last?.at || !last.state) return ''
+  const result = {
+    reclaimed: `已退任务，删除 ${last.files ?? 0} 个文件`,
+    files_held: '已退任务，部分或全部文件保留，请核对',
+    unconfirmed: '退种结果待核实，保留文件',
+  }[last.state] || '请核对处理结果'
+  return [formatDateTime(last.at * 1000), last.hash?.slice(0, 10), result].filter(Boolean).join(' · ')
+}
+
+export function admissionText(admission) {
+  if (!admission?.status) return ''
+  const result = {
+    not_ready: '待复核',
+    insufficient_verified_space: '可安全回收的空间不足',
+    candidate_changed: '新种子或下载条件已变化',
+    target_reached: '已腾出所需空间',
+    changed: '任务或引用变化，已停止',
+    files_held: '部分或全部文件保留，请核对',
+    verification_failed: '退种结果待核实',
+    cycle_complete: '本轮检查结束',
+  }[admission.status] || '请核对处理结果'
+  const sizes = [['缺口', admission.needed], ['回收', admission.reclaimed]]
+    .filter(([, bytes]) => Number.isFinite(bytes) && bytes >= 0)
+    .map(([label, bytes]) => `${label} ${(bytes / 1024 ** 3).toFixed(2)} GiB`)
+  return ['按需清理', ...sizes, result].join(' · ')
+}
+
 /** 把全局设置中的空值、零值和正数标准化为后端请求类型。 */
 export function normalizeSettings(settings = {}) {
   const result = { ...(settings || {}) }
-  const limitFields = ['global_min_seed_hours', 'global_inactive_hours', 'global_seed_ratio', 'global_seed_size', 'global_download_time', 'global_seed_avgspeed', 'global_hr_seed_time', 'global_disksize', 'global_maxdlcount', 'global_maxupspeed', 'global_maxdlspeed']
+  result.global_min_retention_hours = retentionHours(result.global_min_retention_hours)
+  if (result.global_min_retention_hours == null) throw new Error(retentionError)
+  const { queued, stale, grace, error } = reclaimPeriods(result)
+  if (error && result.global_proxy_delete && strictCapacityMode(result)) throw new Error(error)
+  result.global_queued_retention_hours = queued ?? defaultQueuedHours
+  result.global_stale_demand_hours = stale >= 48 ? stale : 0
+  result.global_iyuu_grace_hours = grace ?? 0
+  result.global_min_seed_hours = seedHours(result.global_min_seed_hours)
+  if (result.global_min_seed_hours != null && (!Number.isFinite(result.global_min_seed_hours) || result.global_min_seed_hours < 0)) {
+    throw new Error('累计做种时长须为非负数。')
+  }
+  const limitFields = ['global_inactive_hours', 'global_seed_ratio', 'global_seed_size', 'global_download_time', 'global_seed_avgspeed', 'global_hr_seed_time', 'global_disksize', 'global_maxdlcount', 'global_maxupspeed', 'global_maxdlspeed']
   limitFields.forEach(key => {
     const value = Number(result[key] || 0)
     result[key] = value > 0 ? value : null
   })
+  result.global_stall_reclaim = result.global_stall_reclaim === true && canReclaimStalls(result)
+  result.global_iyuu_reclaim = iyuuReclaimActive(result)
+  result.global_on_demand_cleanup = onDemandActive(result)
+  delete result.global_iyuu_exempt_sites
   result.global_proxy_delete = Boolean(result.global_proxy_delete)
+  if ((result.global_stall_reclaim || (result.global_proxy_delete && result.global_cleanup_mode === 'reclaim'))
+      && !validCleanupRoots(result.global_cleanup_roots)) {
+    throw new Error('请在全局设置中指定允许回收的独立刷流目录。')
+  }
   result.global_delete_size_range = result.global_proxy_delete
     ? String(result.global_delete_size_range || '').trim() || null
     : null
@@ -198,27 +382,77 @@ export function effectiveDeleteSettings(settings = {}, task = {}) {
   for (const key of ['seed_ratio', 'seed_size', 'download_time', 'seed_avgspeed', 'hr_seed_time', 'hr_seed_ratio', 'hr_ratio_basis', 'del_no_free', 'delete_except_tags']) {
     if (task[key] !== null && task[key] !== undefined && task[key] !== '') result[`global_${key}`] = task[key]
   }
-  result.global_min_seed_hours = task.min_seed_hours ?? task.seed_time ?? settings.global_min_seed_hours
+  result.global_min_seed_hours = seedHours(task.min_seed_hours) ?? task.seed_time ?? seedHours(settings.global_min_seed_hours)
   if (task.seed_inactivetime != null && task.seed_inactivetime !== '') result.global_inactive_hours = Number(task.seed_inactivetime) / 60
   return result
 }
 
-/** Full explanation used by tooltips and mobile cards. */
-export function globalDeleteRules(settings = {}, task = {}) {
+function hasRequiredDurations(settings) {
+  const hours = settings.global_min_seed_hours
+  return Number.isFinite(hours) && hours >= 0 && Number(settings.global_inactive_hours) > 0
+}
+
+// 工作台、种子列表和编辑预览共用同一套生效条件。每行都是纯文本。
+export function globalDeleteSections(settings = {}, task = {}) {
   settings = effectiveDeleteSettings(settings, task)
-  const rules = []
+  const sections = []
   const hours = Number(settings.global_min_seed_hours || 0)
+  const retention = []
+  if (settings.global_proxy_delete) {
+    const [low, high] = String(settings.global_delete_size_range || '').split('-')
+    const range = low && high ? `${high} GiB 开始 · ${low} GiB 停止` : '容量阈值未设全'
+    sections.push({ title: '容量清理', lines: [capacityModeLabel(settings), range] })
+    retention.push(`最低保留期 ${retentionLabel(settings.global_min_retention_hours)}`)
+  }
+  if (strictCapacityMode(settings)) {
+    const { queued, stale, grace } = reclaimPeriods(settings)
+    if (!hasRequiredDurations(settings)) {
+      sections.push({ title: '保留条件', lines: [...retention, '缺少做种或闲置时长，保留任务'] })
+      return sections
+    }
+    const idle = `连续未活动至少 ${settings.global_inactive_hours} 小时`
+    retention.push(hours > 0 ? `累计做种至少 ${hours} 小时且${idle}` : `不要求累计做种，${idle}`)
+    sections.push({ title: '保留条件', lines: retention })
+    if (!hours) {
+      sections.push({ title: '排队保护', lines: [queued > 0 ? `排队主种还须完成满 ${queued} 小时` : '排队主种始终保留'] })
+    }
+    if (iyuuReclaimActive(settings)) {
+      const lines = ['仅联动已完成的辅种，做种时长只看主种', '每个任务单独检查闲置时间和 H&R']
+      if (grace) lines.push(`零流量辅种独立观察 ${grace} 小时`)
+      sections.push({ title: 'IYUU 辅种', lines })
+    } else {
+      sections.push({ title: '适用范围', lines: ['仅处理已完成的独占任务'] })
+    }
+    sections.push({ title: 'Tracker', lines: stale >= 48
+      ? ['上报正常，无人下载或满足观察期（按峰值）', `单人观察 ${stale} 小时无活动 · 多人观察 ${Math.max(168, stale)} 小时无活动`]
+      : ['须上报正常且无人下载'] })
+    sections.push({ title: '清理前复核', lines: ['两轮无连接、无传输，H&R 已放行'] })
+    if (onDemandActive(settings)) {
+      sections.push({ title: '提前清理', lines: ['新任务只差空间时，按缺口提前清理'] })
+    }
+    return sections
+  }
+  const rules = []
   if (hours > 0) rules.push(`累计做种 ${hours} 小时`)
   if (Number(settings.global_inactive_hours) > 0) rules.push(`未活动 ${settings.global_inactive_hours} 小时`)
   if (Number(settings.global_seed_ratio) > 0) rules.push(`分享率达到 ${settings.global_seed_ratio}`)
-  if (Number(settings.global_seed_size) > 0) rules.push(`上传量达到 ${settings.global_seed_size} GB`)
+  if (Number(settings.global_seed_size) > 0) rules.push(`上传量达到 ${settings.global_seed_size} GiB`)
   if (Number(settings.global_download_time) > 0) rules.push(`未完成下载超过 ${settings.global_download_time} 小时`)
-  if (Number(settings.global_seed_avgspeed) > 0) rules.push(`平均上传速度低于 ${settings.global_seed_avgspeed} KB/s`)
+  if (Number(settings.global_seed_avgspeed) > 0) rules.push(`平均上传速度低于 ${settings.global_seed_avgspeed} KiB/s`)
   if (settings.global_del_no_free) rules.push('促销过期且下载未完成')
-  let text = rules.join(' 或 ') || '未配置普通种子条件'
-  text = `触发条件：${text}。保护标签、容量和共享文件检查须同时通过，H&R 标签由助手维护`
-  text += '。共享文件的每个关联任务均须分别达标（且关系），不合并时间或上传量，任意任务未达标或受保护则整组保留'
-  return text
+  if (retention.length) sections.push({ title: '保留条件', lines: retention })
+  sections.push({ title: '满足任一项', lines: rules.length ? rules : ['未配置普通种子条件'] })
+  sections.push({ title: '同时满足', lines: [
+    '保护标签、容量和共享文件检查须同时通过',
+    'H&R 标签由助手维护，关联任务分别核验（且关系）',
+    '保留共享文件，不合并做种时间或上传量',
+  ] })
+  return sections
+}
+
+// 保持纯文本调用兼容，避免维护两份规则。
+export function globalDeleteRules(settings, task) {
+  return globalDeleteSections(settings, task).flatMap(section => section.lines).join('。')
 }
 
 /** Compact summary follows the configured criteria, without rounding durations. */
@@ -227,12 +461,20 @@ export function globalDeleteSummary(settings = {}, task = {}) {
   const duration = value => Number(value) % 24 === 0 ? `${Number(value) / 24}天` : `${Number(value)}小时`
   const rules = []
   const hours = Number(settings.global_min_seed_hours || 0)
+  if (strictCapacityMode(settings)) {
+    if (!hasRequiredDurations(settings)) return '时长未设全，保留任务'
+    if (hours === 0) {
+      const { queued } = reclaimPeriods(settings)
+      return `闲置≥${duration(settings.global_inactive_hours)} · ${queued ? '排队主种完成满' + duration(queued) : '排队保留'}`
+    }
+    return `做种≥${duration(hours)}且闲置≥${duration(settings.global_inactive_hours)}`
+  }
   if (hours > 0) rules.push(duration(hours))
   if (Number(settings.global_inactive_hours) > 0) rules.push(`闲置${duration(settings.global_inactive_hours)}`)
   if (Number(settings.global_seed_ratio) > 0) rules.push(`分享率≥${settings.global_seed_ratio}`)
-  if (Number(settings.global_seed_size) > 0) rules.push(`上传≥${settings.global_seed_size}GB`)
+  if (Number(settings.global_seed_size) > 0) rules.push(`上传≥${settings.global_seed_size}GiB`)
   if (Number(settings.global_download_time) > 0) rules.push(`下载超时${duration(settings.global_download_time)}`)
-  if (Number(settings.global_seed_avgspeed) > 0) rules.push(`均速≤${settings.global_seed_avgspeed}KB/s`)
+  if (Number(settings.global_seed_avgspeed) > 0) rules.push(`均速≤${settings.global_seed_avgspeed}KiB/s`)
   if (settings.global_del_no_free) rules.push('促销过期')
   let summary = rules.slice(0, 2).join('或')
   if (rules.length > 2) summary += `等${rules.length}项`
@@ -248,4 +490,52 @@ export function orderedIds(tasks, from, to, visible = tasks) {
   const selected = new Set(ids)
   let index = 0
   return tasks.map(t => selected.has(t.id) ? ids[index++] : t.id)
+}
+
+/** 全局设置共用一个草稿。校验失败时定位到对应页，并保留其他页的输入。 */
+export function settingsIssue(draft, low, high) {
+  const optional = v => v == null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0)
+  const integer = (v, min, max) => v !== '' && v != null && Number.isInteger(Number(v))
+    && Number(v) >= min && Number(v) <= max
+  if (retentionHours(draft.global_min_retention_hours) == null) return { tab: 'general', message: retentionError }
+  if (!optional(draft.global_maxdlcount) || !Number.isInteger(Number(draft.global_maxdlcount || 0))) {
+    return { tab: 'general', message: '同时下载任务数须为非负整数，留空表示不限。' }
+  }
+  if (![draft.global_maxupspeed, draft.global_maxdlspeed].every(optional)) {
+    return { tab: 'general', message: '带宽上限不能为负数，留空表示不限。' }
+  }
+  if (!optional(draft.global_disksize)) {
+    return { tab: 'general', message: '刷流容量上限不能为负数，留空表示不限。' }
+  }
+  if (![draft.global_min_seed_hours, draft.global_inactive_hours,
+    draft.global_seed_ratio, draft.global_seed_size, draft.global_download_time,
+    draft.global_seed_avgspeed].every(optional)) {
+    return { tab: 'capacity', message: '时长及其他清理条件不能为负数。' }
+  }
+  if (draft.global_proxy_delete) {
+    if (!(Number(low) > 0 && Number(high) > Number(low) && Number.isFinite(Number(high)))) {
+      return { tab: 'capacity', message: '开始清理容量必须大于停止清理容量，且两者均大于零。' }
+    }
+    if (iyuuReclaimActive(draft) && !(Number(draft.global_inactive_hours) > 0)) {
+      return { tab: 'capacity', message: '请为联动回收设置连续闲置时间。' }
+    }
+    const { error } = reclaimPeriods(draft)
+    if (strictCapacityMode(draft) && error) return { tab: 'capacity', message: error }
+  }
+  if (!integer(draft.global_stall_minutes, 1, 43200) || !integer(draft.global_retry_minutes, 1, 43200)) {
+    return { tab: 'stall', message: '无进度时长和重试间隔须为 1 至 43200 分钟的整数。' }
+  }
+  if (!integer(draft.global_retry_limit, 0, 20)) {
+    return { tab: 'stall', message: '最多重试次数须为 0 至 20 的整数。' }
+  }
+  const since = String(draft.global_stall_after || '').trim()
+  if (since && (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(since) || !Number.isFinite(Date.parse(since)))) {
+    return { tab: 'stall', message: '请填写带时区的起始时间，如 2026-12-30T08:00:00+08:00，或留空。' }
+  }
+  const capacity = draft.global_proxy_delete && strictCapacityMode(draft)
+  if ((capacity || (draft.global_stall_reclaim && canReclaimStalls(draft))) &&
+      !validCleanupRoots(draft.global_cleanup_roots)) {
+    return { tab: capacity ? 'capacity' : 'stall', message: '请填写独立刷流目录的绝对路径，按回车确认。' }
+  }
+  return null
 }

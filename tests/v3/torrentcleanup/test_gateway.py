@@ -111,3 +111,24 @@ def test_local_minimum_does_not_turn_unfinished_download_into_hr(progress,left,h
     qbc=SimpleNamespace(torrents_info=lambda **kwargs:[{'hash':'a'*40,'name':'example','state':'error' if progress<1 else 'stalledUP','progress':progress,'amount_left':left,'seeding_time':hours*3600,'size':100,'tags':'','save_path':'/downloads','ratio':0}],torrents_trackers=lambda **kwargs:[{'url':'https://site.test/announce','status':2,'msg':''}])
     g.service=lambda name:SimpleNamespace(type='qbittorrent',instance=SimpleNamespace(qbc=qbc))
     assert g.snapshot('QB')[0].torrent.hr is protected
+
+
+@pytest.mark.parametrize("peers,expected",[(0,True),(1,False),(None,False)])
+def test_transmission_torrent_is_get_only(peers,expected):
+    """transmission-rpc Torrent exposes get(), not subscription."""
+    raw = dict(hashString='1'*40, name='test', status=6, error=2, totalSize=400, percentDone=1,
+               leftUntilDone=0, downloadDir='/data', addedDate=1000, labels=[], rateDownload=0,rateUpload=0,
+               peersConnected=peers, peersGettingFromUs=0, peersSendingToUs=0,
+               trackerStats=[dict(announce='https://tracker.example/announce', hasAnnounced=True,
+                                  lastAnnounceSucceeded=False, lastAnnounceTimedOut=False, lastAnnounceTime=2000,
+                                  lastAnnounceResult='unregistered torrent')])
+    def get_rows(arguments):
+        assert {'peersConnected','peersGettingFromUs','peersSendingToUs'} <= set(arguments)
+        return [SimpleNamespace(get=raw.get)]
+    gw=gateway.Gateway.__new__(gateway.Gateway)
+    gw.service=lambda name:SimpleNamespace(type='transmission',instance=SimpleNamespace(trc=SimpleNamespace(get_torrents=get_rows)))
+    gw.policies={1:SitePolicy(site_id=1,tracker_hosts=['tracker.example'],verification='nexusphp')}
+    gw.sites={1:dict(id=1,url='https://example/')}
+    row,=gw.snapshot('TR')
+    assert row.idle_peers is expected
+    assert row.torrent.healthy and row.trackers[1][0]['failed'] is True

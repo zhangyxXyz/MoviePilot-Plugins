@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from math import isfinite
 
+from .hr_labels import blocked_tags
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -135,7 +137,7 @@ def evaluate(rule: Rule, torrent: Torrent,
         reasons.append("任务还关联未选中的站点")
     if not rule.include_tags.issubset(torrent.tags):
         reasons.append("缺少必需标签")
-    if rule.protect_tags.intersection(torrent.tags):
+    if blocked_tags(torrent.tags, rule.protect_tags):
         reasons.append("命中保护标签")
     if torrent.hr is not False:
         reasons.append("H&R 未满足或无法确认")

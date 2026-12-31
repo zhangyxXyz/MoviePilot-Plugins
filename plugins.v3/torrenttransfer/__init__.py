@@ -1,7 +1,8 @@
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
 from typing import Any, List, Dict, Tuple, Optional, Union
 
 import pytz
@@ -29,7 +30,7 @@ class TorrentTransfer(_PluginBase):
     # 插件图标
     plugin_icon = "seed.png"
     # 插件版本
-    plugin_version = "3.0.1"
+    plugin_version = "3.1.5"
     # 插件作者
     plugin_author = "seiun, jxxghp"
     # 作者主页
@@ -68,50 +69,93 @@ class TorrentTransfer(_PluginBase):
     _remainoldtag = False
     _preserve_tag_names = ""
     # 退出事件
-    _event = Event()
-    # 待检查种子清单
-    _recheck_torrents = {}
-    _is_recheck_running = False
+    _event = None
+    _preview_only = True
+    _require_hr = False
+    _local_root = ""
+    _incomplete_mapping = ""
+    _exempt_tags = "免考"
+    _announce_timeout = 600
+    _batch_size = 1
+    _added_after = 0
+    _scope = frozenset()
+    _historical_hashes = frozenset()
+    _history_pending = frozenset()
+    _filter = ""
+    _lock = RLock()
+    _last_scan = ""
+    _pending = None
+    _discover = True
     # 任务标签
     _torrent_tags = []
 
     def init_plugin(self, config: dict = None):
+        # 先停止旧配置的校验任务，避免使用新下载器处理上一轮的选集。
+        self.stop_service()
+        self._lock = RLock()
+        self._event = Event()
+        self._pending = set()
+        self._path_repairs = {}
+        self._discover = True
+        self._duplicates = {}
+        self._history_pending = set()
+        self._results = {}
+        self._last_summary = {}
+        self._last_scan = ""
 
-        # 读取配置
+        # 原配置没有新开关时先预览，旧的删除权限不会在升级时自行生效。
+        config = config or {}
+        self._preview_only = config.get("preview_only") is not False
+        self._local_root = (config.get("local_root") or "").strip()
+        self._incomplete_mapping = (config.get("incomplete_mapping") or "").strip()
+        self._require_hr = config.get("require_hr") is True
+        self._exempt_tags = config.get("exempt_tags", "免考")
+        self._filter = (config.get("filter") or "").strip().lower()
+        try:
+            stamp=(config.get("added_after") or "").strip()
+            cutoff=datetime.fromisoformat(stamp) if stamp else None
+            self._added_after=int(cutoff.timestamp()) if cutoff and cutoff.tzinfo else (-1 if stamp else 0)
+        except (ValueError,TypeError,AttributeError):
+            self._added_after=-1
+        self._scope = frozenset(self.__split_tag_names(
+            (config.get("include_hashes") or "").replace("\n", ",").lower()))
+        self._historical_hashes = frozenset(self.__split_tag_names(
+            (config.get("historical_hashes") or "").replace("\n", ",").lower()))
+        self._batch_size = self.__bounded(config.get("batch_size", 1), 1, 50)
+        self._announce_timeout = self.__bounded(config.get("announce_timeout", 600), 30, 86400)
+        check_once = config.get("check_once") is True
         if config:
-            self._enabled = config.get("enabled")
-            self._onlyonce = config.get("onlyonce")
+            self._enabled = config.get("enabled") is True
+            self._onlyonce = config.get("onlyonce") is True
             self._cron = config.get("cron")
-            self._notify = config.get("notify")
+            self._notify = config.get("notify") is True
             self._nolabels = config.get("nolabels")
-            self._includelabels = config.get("includelabels")
+            self._includelabels = config.get("includelabels", "已整理")
             self._includecategory = config.get("includecategory")
             self._frompath = config.get("frompath")
             self._topath = config.get("topath")
             self._fromdownloader = config.get("fromdownloader")
             self._todownloader = config.get("todownloader")
-            self._deletesource = config.get("deletesource")
-            self._deleteduplicate = config.get("deleteduplicate")
+            self._deletesource = config.get("deletesource") is True
+            self._deleteduplicate = config.get("deleteduplicate") is True
             self._fromtorrentpath = config.get("fromtorrentpath")
             self._nopaths = config.get("nopaths")
-            self._autostart = config.get("autostart")
-            self._skipverify = config.get("skipverify")
+            self._autostart = config.get("autostart") is True
+            self._skipverify = config.get("skipverify") is True
             self._transferemptylabel = config.get("transferemptylabel")
             self._add_torrent_tags = config.get("add_torrent_tags") or ""
-            self._torrent_tags = self._add_torrent_tags.strip().split(",") if self._add_torrent_tags else []
+            self._torrent_tags = self.__split_tag_names(self._add_torrent_tags)
             self._remainoldcat = config.get("remainoldcat")
             self._remainoldtag = config.get("remainoldtag")
             self._preserve_tag_names = config.get("preserve_tag_names") or ""
 
-        # 停止现有任务
-        self.stop_service()
-
         # 启动定时任务 & 立即运行一次
-        if self.get_state() or self._onlyonce:
+        if self.get_state() or self._onlyonce or check_once:
             if not self.__validate_config():
                 self._enabled = False
                 self._onlyonce = False
                 config["enabled"] = self._enabled
+                config["check_once"] = False
                 config["onlyonce"] = self._onlyonce
                 self.update_config(config=config)
                 return
@@ -119,13 +163,13 @@ class TorrentTransfer(_PluginBase):
             # 定时服务
             self._scheduler = BackgroundScheduler(timezone=settings.TZ)
 
-            if self._autostart:
-                # 追加种子校验服务
-                self._scheduler.add_job(self.check_recheck, 'interval', minutes=0.5)
+            # 手动只读检查永不接管既有任务。恢复只在明确启用或执行交接时开放。
+            if not self._preview_only and (self.get_state() or (self._onlyonce and not check_once)):
+                self._scheduler.add_job(self.check_recheck, 'interval', seconds=30)
 
-            if self._onlyonce:
-                logger.info(f"转移做种服务启动，立即运行一次")
-                self._scheduler.add_job(self.transfer, 'date',
+            if self._onlyonce or check_once:
+                config["check_once"] = False
+                self._scheduler.add_job(self.preview if check_once else self.transfer, 'date',
                                         run_date=datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(
                                             seconds=3))
                 self._onlyonce = False
@@ -133,7 +177,6 @@ class TorrentTransfer(_PluginBase):
                 self.update_config(config=config)
             # 启动服务
             if self._scheduler.get_jobs():
-                self._scheduler.print_jobs()
                 self._scheduler.start()
 
     @staticmethod
@@ -204,6 +247,34 @@ class TorrentTransfer(_PluginBase):
                 'component': 'VForm',
                 'content': [
                     {
+                        'component': 'VAlert',
+                        'props': {'type': 'info', 'variant': 'tonal'},
+                        'text': 'qB → TR 会在校验与上报通过后交接。只读检查不暂停、不启动、不移除。'
+                                '单独使用时需要明确免考标签，选择助手联动后要求有效考核结论。'
+                                '保存后可在详情查看各任务原因。保留、勿删、勿转移始终保护。'
+                                '其他方向只暂停添加，需人工交接。',
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                             'content': [{'component': component, 'props': {'model': key, 'label': label}}]}
+                            for component, key, label in [
+                                ('VSwitch', 'preview_only', '只预览（不操作下载器）'),
+                                ('VSwitch', 'check_once', '立即检查一次（只读）'),
+                                ('VSwitch', 'require_hr', '必须有 H&R 助手放行'),
+                                ('VTextField', 'exempt_tags', '独立使用时确认免考的标签'),
+                                ('VTextField', 'local_root', 'MP 本地源根目录（留空同源）'),
+                                ('VTextField', 'incomplete_mapping', '空格原名校验用临时目录（TR 绝对路径=MP 绝对路径）'),
+                                ('VTextField', 'announce_timeout', '上报等待秒数（30–86400）'),
+                                ('VTextField', 'batch_size', '每批最多交接（1–50）'),
+                                ('VTextField', 'filter', '详情筛选（名称、哈希、原因，仅影响显示）'),
+                                ('VTextField', 'added_after', '仅交接此后添加的任务（带时区，例如 2026-12-30T08:00:00+08:00，留空不限）'),
+                                ('VTextField', 'include_hashes', '仅处理这些完整哈希（逗号分隔，留空不限）'),
+                            ]
+                        ]
+                    },
+                    {
                         'component': 'VRow',
                         'content': [
                             {
@@ -265,7 +336,7 @@ class TorrentTransfer(_PluginBase):
                                         'component': 'VSwitch',
                                         'props': {
                                             'model': 'onlyonce',
-                                            'label': '立即运行一次',
+                                            'label': '按当前模式执行一次',
                                         }
                                     }
                                 ]
@@ -515,7 +586,7 @@ class TorrentTransfer(_PluginBase):
                                         'component': 'VSwitch',
                                         'props': {
                                             'model': 'deletesource',
-                                            'label': '删除源种子',
+                                            'label': '成功上报后只移除源任务',
                                         }
                                     }
                                 ]
@@ -531,7 +602,9 @@ class TorrentTransfer(_PluginBase):
                                         'component': 'VSwitch',
                                         'props': {
                                             'model': 'deleteduplicate',
-                                            'label': '删除重复种子',
+                                            'label': '允许核实后去重（需同时允许移除源任务）',
+                                            'hint': '与新建共用批次名额。仅在源端空闲、两端保护允许且归档端成功上报后移除源任务，保留文件。',
+                                            'persistent-hint': True,
                                         }
                                     }
                                 ]
@@ -540,6 +613,19 @@ class TorrentTransfer(_PluginBase):
                                 'component': 'VCol',
                                 'props': {'cols': 12},
                                 'content': [
+                                    {
+                                        'component': 'VTextarea',
+                                        'props': {
+                                            'model': 'historical_hashes',
+                                            'label': '历史重复交接（完整哈希，逗号或换行分隔，留空关闭）',
+                                            'rows': 2,
+                                            'hint': '只处理添加时间起点及以前、两端已有的任务。代替源端包含标签，'
+                                                    '独立于普通去重开关。需允许移除源任务和 H&R 助手双端放行。'
+                                                    '明确重复上报时会暂停空闲源等待归档上报，失败恢复。'
+                                                    '请等交接结束后再移出名单。',
+                                            'persistent-hint': True,
+                                        }
+                                    },
                                     {
                                         'component': 'VSwitch',
                                         'props': {
@@ -586,11 +672,23 @@ class TorrentTransfer(_PluginBase):
             }
         ], {
             "enabled": False,
+            "preview_only": True,
+            "check_once": False,
+            "require_hr": False,
+            "exempt_tags": "免考",
+            "local_root": "",
+            "incomplete_mapping": "",
+            "announce_timeout": 600,
+            "batch_size": 1,
+            "filter": "",
+            "include_hashes": "",
+            "historical_hashes": "",
+            "added_after": "",
             "notify": False,
             "onlyonce": False,
             "cron": "",
             "nolabels": "",
-            "includelabels": "",
+            "includelabels": "已整理",
             "includecategory": "",
             "frompath": "",
             "topath": "",
@@ -610,13 +708,42 @@ class TorrentTransfer(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        pass
+        rows = [row for row in list(getattr(self, "_results", {}).values())
+                if self._filter in " ".join(row.values()).lower()]
+        summary = "只预览" if self._preview_only else "已允许执行"
+        return [
+            {"component": "VAlert", "props": {"type": "info", "variant": "tonal"},
+             "text": f"{self._fromdownloader or '未选源端'} → {self._todownloader or '未选目标'} · "
+                     f"{summary} · {self._last_scan or '尚未检查'} · 显示 {len(rows)} 条。"
+                     "详情只在本次运行中保留。交接进度按下载器标签恢复。"},
+            {"component": "VDataTable", "props": {
+                "headers": [{"title": "名称", "key": "name"}, {"title": "哈希", "key": "hash"},
+                            {"title": "处理情况", "key": "reason"}],
+                "items": rows, "items-per-page": 20, "density": "compact", "item-value": "hash"}},
+        ]
+
+    @staticmethod
+    def __bounded(value, minimum, maximum):
+        try:
+            number = int(str(value))
+            return number if minimum <= number <= maximum else 0
+        except (TypeError, ValueError):
+            return 0
 
     def __validate_config(self) -> bool:
         """
         校验配置
         """
-        # 检查配置
+        if self._added_after < 0:
+            self.systemmessage.put("新增任务起点必须是带时区的时间", title="自动转移做种")
+            return False
+        if any(not re.fullmatch("[a-f0-9]{40}", tid) for tid in self._scope | self._historical_hashes):
+            self.systemmessage.put("试运行和历史交接范围需完整的 40 位种子哈希", title="自动转移做种")
+            return False
+        if not (self._fromdownloader and self._todownloader and self._fromtorrentpath
+                and self._batch_size and self._announce_timeout):
+            self.systemmessage.put("请配置两端下载器、种子目录和有效的批次及超时值", title="自动转移做种")
+            return False
         if self._fromtorrentpath and not Path(self._fromtorrentpath).exists():
             logger.error(f"源下载器种子文件保存路径不存在：{self._fromtorrentpath}")
             self.systemmessage.put(f"源下载器种子文件保存路径不存在：{self._fromtorrentpath}", title="自动转移做种")
@@ -649,7 +776,8 @@ class TorrentTransfer(_PluginBase):
         return list(dict.fromkeys(label.strip() for label in labels if label and label.strip()))
 
     def __download(self, service: ServiceInfo, content: bytes,
-                   save_path: str, torrent: TorrentDictionary) -> Optional[str]:
+                   save_path: str, torrent: TorrentDictionary,
+                   unwanted: Optional[List[int]] = None, markers=None) -> Optional[str]:
         """
         添加下载任务
         """
@@ -686,33 +814,104 @@ class TorrentTransfer(_PluginBase):
         elif downloader_helper.is_downloader("transmission", service=service):
             # 添加任务
             new_tag = self.__transfer_labels(torrent, from_service.type, category_label=True)
-            torrent = downloader.add_torrent(content=content,
-                                             download_dir=save_path,
-                                             is_paused=True,
-                                             labels=new_tag)
-            if not torrent:
-                return None
+            if markers:
+                new_tag = list(dict.fromkeys(new_tag + markers))
+            if unwanted:
+                # MoviePilot 包装层没有暴露此参数。创建时一次性传入，避免覆盖并发添加的同哈希任务。
+                added = downloader.trc.add_torrent(torrent=content, download_dir=save_path,
+                                                   paused=True, labels=new_tag, files_unwanted=unwanted)
             else:
-                return torrent.hashString
+                added = downloader.add_torrent(content=content, download_dir=save_path,
+                                               is_paused=True, labels=new_tag)
+            return self.__get_hash(added, "transmission") if added else None
 
         logger.error(f"不支持的下载器类型")
         return None
 
+    def record_handoff(self, source, target, torrent_hash, download_id):
+        """只为已经交接的任务记录原下载器与目标哈希。"""
+        self.save_data(key=f"{source.name}-{torrent_hash}",
+                       value={
+                           "to_download": target.name,
+                           "to_download_id": download_id,
+                           "delete_source": self._deletesource,
+                           "delete_duplicate": self._deleteduplicate,
+                       })
+
+    def add_paused(self, *args):
+        return self.__download(*args)
+
+    def note(self, tid, name, reason):
+        self._results[tid] = {"hash": tid, "name": name, "reason": reason}
+
+    def preview(self):
+        self.__scan(preview=True)
+
     def transfer(self):
-        """
-        开始转移做种
-        """
-        logger.info("开始转移做种任务 ...")
+        self.__scan(preview=self._preview_only)
 
-        if not self.__validate_config():
+    def check_recheck(self):
+        if self._preview_only or (not self._discover and not self._pending and not self._history_pending):
             return
+        self.__scan(preview=False, resume=True)
 
+    def __scan(self, preview, resume=False):
+        from .handoff import Handoff, SelectionError
+
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._event.is_set() or not self.__validate_config():
+                return
+            if self._pending is None:
+                self._pending, self._duplicates = set(), {}
+                self._history_pending = set()
+                self._results, self._last_summary = {}, {}
+            source = self.service_info(self._fromdownloader)
+            target = self.service_info(self._todownloader)
+            if (not source or not target or source.name != self._fromdownloader
+                    or target.name != self._todownloader):
+                raise SelectionError("下载器未连接或名称不匹配，未执行新动作")
+            self._results.pop("", None)
+            if source.type == "qbittorrent" and target.type == "transmission":
+                Handoff(self, source, target, preview).scan(resume)
+            elif preview:
+                self._results.clear()
+                self.note("", "", "当前方向仅支持原有暂停添加流程，未操作下载器")
+            elif resume:
+                self._discover = False
+            else:
+                self.__legacy_transfer()
+        except Exception as err:
+            reason = str(err) if isinstance(err, SelectionError) else type(err).__name__
+            if self._pending is not None:
+                self.note("", "", f"本轮暂缓，等待复查（{reason}）")
+        else:
+            self._last_scan = ("预览 " if preview else "检查 ") + datetime.now().strftime("%m-%d %H:%M:%S")
+        finally:
+            self._lock.release()
+        if self._notify and not preview and self._pending is not None:
+            changes = {tid: item["reason"] for tid, item in self._results.copy().items()}
+            if changes != self._last_summary:
+                count = sum(self._last_summary.get(k) != v for k, v in changes.items())
+                self._last_summary = changes
+                if count:
+                    self.post_message(mtype=NotificationType.SiteMessage, title="【转移做种状态变化】",
+                                      text=f"{count} 条状态变化，请在插件详情查看。")
+
+    def __legacy_transfer(self):
+        """其它下载器方向仅沿用原生添加流程，不通过这条路径处理 qB → TR。"""
         from_service = self.service_info(self._fromdownloader)
         from_downloader: Optional[Union[Qbittorrent, Transmission]] = from_service.instance if from_service else None
         to_service = self.service_info(self._todownloader)
         to_downloader: Optional[Union[Qbittorrent, Transmission]] = to_service.instance if to_service else None
 
         if not from_downloader or not to_downloader:
+            return
+
+        downloader_helper = DownloaderHelper()
+        source_is_qb = downloader_helper.is_downloader("qbittorrent", service=from_service)
+        if source_is_qb and to_service.type == "transmission":
             return
 
         torrents = from_downloader.get_completed_torrents()
@@ -731,6 +930,8 @@ class TorrentTransfer(_PluginBase):
 
             # 获取种子hash
             hash_str = self.__get_hash(torrent, from_service.type)
+            if self._scope and hash_str not in self._scope:
+                continue
             # 获取保存路径
             save_path = self.__get_save_path(torrent, from_service.type)
 
@@ -753,6 +954,8 @@ class TorrentTransfer(_PluginBase):
             is_torrent_labels_empty = torrent_labels == [''] or torrent_labels == [] or torrent_labels is None
             if is_torrent_labels_empty:
                 torrent_labels = []
+            if {"勿转移", "保留", "勿删", "误删", "勿暂停", "H&R", "H&R待核验"}.intersection(torrent_labels):
+                continue
 
             # 如果分类项存在数值，则进行判断
             if self._includecategory:
@@ -806,11 +1009,12 @@ class TorrentTransfer(_PluginBase):
             skip = 0
             # 删除重复数
             del_dup = 0
+            pending = 0
 
-            downloader_helper = DownloaderHelper()
             for torrent_item in trans_torrents:
+                torrent_hash = torrent_item["hash"]
                 # 检查种子文件是否存在
-                torrent_file = Path(self._fromtorrentpath) / f"{torrent_item.get('hash')}.torrent"
+                torrent_file = Path(self._fromtorrentpath) / f"{torrent_hash}.torrent"
                 if not torrent_file.exists():
                     logger.error(f"种子文件不存在：{torrent_file}")
                     # 失败计数
@@ -818,50 +1022,47 @@ class TorrentTransfer(_PluginBase):
                     continue
 
                 # 查询hash值是否已经在目的下载器中
-                torrent_info, _ = to_downloader.get_torrents(ids=[torrent_item.get('hash')])
-                if torrent_info:
-                    # 删除重复的源种子，不能删除文件！
-                    if self._deleteduplicate:
-                        logger.info(f"删除重复的源下载器任务（不含文件）：{torrent_item.get('hash')} ...")
-                        from_downloader.delete_torrents(delete_file=False, ids=[torrent_item.get('hash')])
-                        del_dup += 1
-                    else:
-                        logger.info(f"{torrent_item.get('hash')} 已在目的下载器中，跳过 ...")
-                        # 跳过计数
-                        skip += 1
+                torrent_info, query_error = to_downloader.get_torrents(ids=[torrent_hash])
+                if query_error or torrent_info is None:
+                    logger.warning(f"{torrent_hash} 查询目标任务失败，跳过转移")
+                    fail += 1
                     continue
-
-                # 转换保存路径
+                # 先确认源选择，失败时禁止回退到默认全选，也不能在下轮按重复任务删除。
                 download_dir = self.__convert_save_path(torrent_item.get('save_path'),
-                                                        self._frompath,
-                                                        self._topath)
+                                                        self._frompath, self._topath)
+                if torrent_info:
+                    skip += 1
+                    continue
                 if not download_dir:
                     logger.error(f"转换保存路径失败：{torrent_item.get('save_path')}")
                     # 失败计数
                     fail += 1
                     continue
 
-                # 如果源下载器是QB检查是否有Tracker，没有的话额外获取
-                if downloader_helper.is_downloader("qbittorrent", service=from_service):
-                    # 读取种子内容、解析种子文件
+                # 同一份内容用于选集匹配和提交，避免校验后文件被替换。
+                try:
                     content = torrent_file.read_bytes()
                     if not content:
-                        logger.warn(f"读取种子文件失败：{torrent_file}")
-                        fail += 1
-                        continue
+                        raise OSError("空种子文件")
+                except OSError:
+                    logger.warning(f"读取种子文件失败：{torrent_file}")
+                    fail += 1
+                    continue
+                # 如果源下载器是QB检查是否有Tracker，没有的话额外获取
+                if source_is_qb:
                     # 读取trackers
                     try:
                         torrent_main = bdecode(content)
                         main_announce = torrent_main.get('announce')
                     except Exception as err:
-                        logger.warn(f"解析种子文件 {torrent_file} 失败：{str(err)}")
+                        logger.warn(f"解析种子文件 {torrent_file} 失败：{type(err).__name__}")
                         fail += 1
                         continue
 
                     if not main_announce:
-                        logger.info(f"{torrent_item.get('hash')} 未发现tracker信息，尝试补充tracker信息...")
+                        logger.info(f"{torrent_hash} 未发现tracker信息，尝试补充tracker信息...")
                         # 读取fastresume文件
-                        fastresume_file = Path(self._fromtorrentpath) / f"{torrent_item.get('hash')}.fastresume"
+                        fastresume_file = Path(self._fromtorrentpath) / f"{torrent_hash}.fastresume"
                         if not fastresume_file.exists():
                             logger.warn(f"fastresume文件不存在：{fastresume_file}")
                             fail += 1
@@ -881,21 +1082,23 @@ class TorrentTransfer(_PluginBase):
                                 # 保留其他tracker，避免单一tracker无法连接
                                 if len(fastresume_trackers) > 1 or len(fastresume_trackers[0]) > 1:
                                     torrent_main['announce-list'] = fastresume_trackers
-                                # 替换种子文件路径
-                                torrent_file = settings.TEMP_PATH / f"{torrent_item.get('hash')}.torrent"
-                                # 编码并保存到临时文件
-                                torrent_file.write_bytes(bencode(torrent_main))
+                                content = bencode(torrent_main)
                         except Exception as err:
-                            logger.error(f"解析fastresume文件 {fastresume_file} 出错：{str(err)}")
+                            logger.error(f"解析fastresume文件 {fastresume_file} 出错：{type(err).__name__}")
                             fail += 1
                             continue
 
                 # 发送到另一个下载器中下载：默认暂停、传输下载路径、关闭自动管理模式
                 logger.info(f"添加转移做种任务到下载器 {to_service.name}：{torrent_file}")
-                download_id = self.__download(service=to_service,
-                                              content=torrent_file.read_bytes(),
-                                              save_path=download_dir,
-                                              torrent=torrent_item.get('torrent'))
+                try:
+                    download_id = self.__download(service=to_service,
+                                                  content=content,
+                                                  save_path=download_dir,
+                                                  torrent=torrent_item.get('torrent'))
+                except Exception as err:
+                    logger.warning(f"添加失败，保留源任务：{type(err).__name__}")
+                    fail += 1
+                    continue
                 if not download_id:
                     # 下载失败
                     fail += 1
@@ -905,116 +1108,20 @@ class TorrentTransfer(_PluginBase):
                     # 下载成功
                     logger.info(f"成功添加转移做种任务，种子文件：{torrent_file}")
 
-                    # TR会自动校验，QB需要手动校验
-                    if downloader_helper.is_downloader("qbittorrent", service=to_service):
-                        if self._skipverify:
-                            if self._autostart:
-                                logger.info(f"{download_id} 跳过校验，开启自动开始，注意观察种子的完整性")
-                                self.__add_recheck_torrents(to_service, download_id)
-                            else:
-                                # 跳过校验
-                                logger.info(f"{download_id} 跳过校验，请自行检查手动开始任务...")
-                        else:
-                            logger.info(f"qbittorrent 开始校验 {download_id} ...")
-                            to_downloader.recheck_torrents(ids=[download_id])
-                            self.__add_recheck_torrents(to_service, download_id)
-                    else:
-                        self.__add_recheck_torrents(to_service, download_id)
-
-                    # 删除源种子，不能删除文件！
-                    if self._deletesource:
-                        logger.info(f"删除源下载器任务（不含文件）：{torrent_item.get('hash')} ...")
-                        from_downloader.delete_torrents(delete_file=False, ids=[torrent_item.get('hash')])
-
-                    # 成功计数
+                    # 其他方向缺少完整上报证明，仅支持暂停添加，不启动目标或自动清理源端。
+                    if downloader_helper.is_downloader("qbittorrent", service=to_service) and not self._skipverify:
+                        to_downloader.recheck_torrents(ids=[download_id])
                     success += 1
-                    # 插入转种记录
-                    history_key = f"{from_service.name}-{torrent_item.get('hash')}"
-                    self.save_data(key=history_key,
-                                   value={
-                                       "to_download": to_service.name,
-                                       "to_download_id": download_id,
-                                       "delete_source": self._deletesource,
-                                       "delete_duplicate": self._deleteduplicate,
-                                   })
-            # 触发校验任务
-            if success > 0 and self._autostart:
-                self.check_recheck()
-
             # 发送通知
             if self._notify:
                 self.post_message(
                     mtype=NotificationType.SiteMessage,
                     title="【转移做种任务执行完成】",
-                    text=f"总数：{total}，成功：{success}，失败：{fail}，跳过：{skip}，删除重复：{del_dup}"
+                    text=f"总数：{total}，成功：{success}，待校验：{pending}，失败：{fail}，跳过：{skip}，删除重复：{del_dup}"
                 )
         else:
             logger.info(f"没有需要转移的种子")
         logger.info("转移做种任务执行完成")
-
-    def __add_recheck_torrents(self, service: ServiceInfo, download_id: str):
-        # 追加校验任务
-        logger.info(f"添加校验检查任务：{download_id} ...")
-        if not self._recheck_torrents.get(service.name):
-            self._recheck_torrents[service.name] = []
-        self._recheck_torrents[service.name].append(download_id)
-
-    def check_recheck(self):
-        """
-        定时检查下载器中种子是否校验完成，校验完成且完整的自动开始辅种
-        """
-        if not self._recheck_torrents:
-            return
-        if not self._todownloader:
-            return
-        if self._is_recheck_running:
-            return
-
-        # 校验下载器
-        to_service = self.service_info(self._todownloader)
-        to_downloader: Optional[Union[Qbittorrent, Transmission]] = to_service.instance if to_service else None
-
-        if not to_downloader:
-            return
-
-        # 需要检查的种子
-        recheck_torrents = self._recheck_torrents.get(to_service.name, [])
-        if not recheck_torrents:
-            return
-
-        logger.info(f"开始检查下载器 {to_service.name} 的校验任务 ...")
-
-        # 运行状态
-        self._is_recheck_running = True
-
-        torrents, _ = to_downloader.get_torrents(ids=recheck_torrents)
-        if torrents:
-            # 可做种的种子
-            can_seeding_torrents = []
-            for torrent in torrents:
-                # 获取种子hash
-                hash_str = self.__get_hash(torrent, to_service.type)
-                # 判断是否可做种
-                if self.__can_seeding(torrent, to_service.type):
-                    can_seeding_torrents.append(hash_str)
-
-            if can_seeding_torrents:
-                logger.info(f"共 {len(can_seeding_torrents)} 个任务校验完成，开始做种")
-                # 开始做种
-                to_downloader.start_torrents(ids=can_seeding_torrents)
-                # 去除已经处理过的种子
-                self._recheck_torrents[to_service.name] = list(
-                    set(recheck_torrents).difference(set(can_seeding_torrents)))
-            else:
-                logger.info(f"没有新的任务校验完成，将在下次个周期继续检查 ...")
-
-        elif torrents is None:
-            logger.info(f"下载器 {to_service.name} 查询校验任务失败，将在下次继续查询 ...")
-        else:
-            logger.info(f"下载器 {to_service.name} 中没有需要检查的校验任务，清空待处理列表")
-            self._recheck_torrents[to_service.name] = []
-
-        self._is_recheck_running = False
 
     @staticmethod
     def __get_hash(torrent: Any, dl_type: str):
@@ -1022,7 +1129,9 @@ class TorrentTransfer(_PluginBase):
         获取种子hash
         """
         try:
-            return torrent.get("hash") if dl_type == "qbittorrent" else torrent.hashString
+            if dl_type == "qbittorrent":
+                return torrent.get("hash")
+            return getattr(torrent, "hash_string", None) or torrent.hashString
         except Exception as e:
             print(str(e))
             return ""
@@ -1063,18 +1172,6 @@ class TorrentTransfer(_PluginBase):
             return ""
 
     @staticmethod
-    def __can_seeding(torrent: Any, dl_type: str):
-        """
-        判断种子是否可以做种并处于暂停状态
-        """
-        try:
-            return (torrent.get("state") in ["pausedUP", "stoppedUP"]) if dl_type == "qbittorrent" \
-                else (torrent.status.stopped and torrent.percent_done == 1)
-        except Exception as e:
-            print(str(e))
-            return False
-
-    @staticmethod
     def __convert_save_path(save_path: str, from_root: str, to_root: str):
         """
         转换保存路径
@@ -1098,16 +1195,16 @@ class TorrentTransfer(_PluginBase):
         return None
 
     def stop_service(self):
-        """
-        退出插件
-        """
+        """先阻止新写入，再等待进行中的扫描退出，防止配置重载穿插交接。"""
+        if self._event is not None:
+            self._event.set()
         try:
             if self._scheduler:
                 self._scheduler.remove_all_jobs()
                 if self._scheduler.running:
-                    self._event.set()
                     self._scheduler.shutdown()
-                    self._event.clear()
                 self._scheduler = None
-        except Exception as e:
-            print(str(e))
+        finally:
+            with self._lock:
+                self._event = Event()
+                self._event.set()

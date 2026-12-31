@@ -13,8 +13,8 @@ LOCK TABLE public.pluginidentity IN SHARE ROW EXCLUSIVE MODE;
 
 CREATE TEMP TABLE local_plugin_targets ON COMMIT DROP AS
 SELECT unnest(ARRAY[
-    'autosubscribe', 'brushflow', 'hitandrun', 'mcpserver',
-    'torrentcleanup', 'torrenttransfer', 'tvdbdiscover'
+    'autosubscribe', 'brushflow', 'downloadguard', 'hitandrun', 'iyuuautoseed', 'mcpserver',
+    'subscribeassistantenhanced', 'torrentcleanup', 'torrenttransfer', 'tvdbdiscover'
 ]) AS plugin_id;
 
 DO $preflight$

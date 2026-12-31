@@ -1,7 +1,13 @@
-"""H&R助手的标签名称配置；不执行识别、复核或标签写入。"""
+"""仅使用 H&R 助手公开的保护标签，保留历史默认标签。"""
+
+
 def protection_tags():
     from app.sdk.plugin import PluginManager
-    config = PluginManager().get_plugin_config('HitAndRun') or {}
-    return set(filter(None, [config.get('confirmed_tag') or 'H&R',
-                             config.get('pending_tag') or 'H&R待核验',
-                             *config.get('tag_aliases', [])]))
+
+    labels = PluginManager().run_plugin_method('HitAndRun', 'protection_tags')
+    defaults = {'H&R', 'H&R待核验'}
+    if labels is None:
+        return defaults
+    if not isinstance(labels, list) or not all(isinstance(tag, str) and tag for tag in labels):
+        raise ValueError('助手保护标签不可用')
+    return defaults.union(labels)

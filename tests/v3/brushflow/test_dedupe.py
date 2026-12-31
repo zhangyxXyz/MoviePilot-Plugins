@@ -1,4 +1,3 @@
-import ast
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -39,17 +38,15 @@ def test_transmission_inventory():
     assert d.inventory(SimpleNamespace(type='transmission',instance=SimpleNamespace(trc=client)),True)==({'b'*40},{('a.test','5')})
 
 def test_preadd_duplicate_never_calls_add_or_changes_tags():
-    source=ast.parse((ROOT/'plugins.v3/brushflow/__init__.py').read_text())
-    cls=next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name=='BrushFlow')
-    method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='__download')
-    method.returns=None
-    for a in method.args.args:a.annotation=None
-    ns={'DuplicateTorrent':d.DuplicateTorrent,'IdentityUnavailable':d.IdentityUnavailable,'content_hashes':d.content_hashes,'inventory':d.inventory,'settings':SimpleNamespace(PROXY=None)}
-    exec(compile(ast.Module(body=[method],type_ignores=[]),'<download>','exec'),ns)
+    from app.plugins.brushflow import BrushFlow, DuplicateTorrent
     client=Mock();client.torrents_info.return_value=[{'hash':'a'*40}]
     downloader=Mock(qbc=client)
     task=SimpleNamespace(up_speed=None,dl_speed=None,site_skip_tips=False,dedupe_hash=True)
-    plugin=SimpleNamespace(_get_task_config=lambda:task,downloader=downloader,service_info=SimpleNamespace(type='qbittorrent',instance=downloader))
+    class TestFlow(BrushFlow):
+        service_info = SimpleNamespace(type='qbittorrent',instance=downloader)
+        def _get_task_config(self):
+            return task
+    plugin=object.__new__(TestFlow)
     torrent=SimpleNamespace(enclosure='magnet:?xt=urn:btih:'+'a'*40,site_proxy=False,site_cookie=None,title='x')
-    with pytest.raises(d.DuplicateTorrent):ns['__download'](plugin,torrent)
+    with pytest.raises(DuplicateTorrent):plugin._BrushFlow__download(torrent)
     downloader.add_torrent.assert_not_called()

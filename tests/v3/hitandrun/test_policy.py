@@ -20,11 +20,11 @@ def test_custom_tag():
     cfg=m.Config(confirmed_tag='HR保护',pending_tag='HR待确认')
     task=m.ScanTask(id='x',name='x',downloader='qb',extra_tags=['辅种'])
     row=dict(tags=['辅种'],site_ids=[1],sites_complete=True,completed=False)
-    assert m.decision(row,{1:m.SiteRule(site_id=1,detection='none')},{},task,cfg)[2]=={'HR保护'}
+    assert m.decision(row,{1:m.SiteRule(site_id=1,detection='none')},{},task,cfg)[2]=={'HR待确认'}
 def test_sites_all_required_and_full_size_basis():
     row=dict(tags=['H&R'],site_ids=[1,3],sites_complete=True,completed=True,seed_seconds=0,ratio=10,uploaded=1900,total_size=100)
     rules={1:m.SiteRule(site_id=1,ratio=2),3:m.SiteRule(site_id=3,ratio=20,ratio_basis='full_size')}
-    args=[row,rules,{},m.ScanTask(id='x',name='x',downloader='qb'),m.Config()]
+    args=[row,rules,{'signals': {'1': True, '3':True}},m.ScanTask(id='x',name='x',downloader='qb'),m.Config()]
     assert m.decision(*args)[0]=='protected'
     row['uploaded']=2000
     assert m.decision(*args)[0]=='released'

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit, urljoin
@@ -42,6 +43,15 @@ class Snapshot:
     uploaded: float | None = None
     total_size: float | None = None
     hr_identified: bool | None = None
+    temporary: str = ''
+    content_path: str = ''
+    task_id: int | None = None
+    archive_files_suspect: bool = False
+    idle_peers: bool = False
+    completed_at: float | None = None
+    started_at: float | None = None
+    force_start: bool | None = None
+    archive_verified: bool = False
 
 
 def numeric(value):
@@ -120,6 +130,7 @@ class Gateway:
         self.hr_auto_release = hr_auto_release
         self.policies = {p.site_id: p for p in site_policies}
         self.sites = {s["id"]: s for s in self.read_sites()}
+        self.review = None
         self.verifier = None
         self._history_rows = None
 
@@ -214,6 +225,13 @@ class Gateway:
                                         profile.detail_path, profile.detail_id_param)
         return list(dict.fromkeys(results))[:10]
 
+    def native_detail(self, row):
+        """退种只读原种子备注。qB 的列表可能不返回备注，须单独取属性。"""
+        svc = self.service(row.torrent.downloader)
+        if svc.type == "qbittorrent":
+            return svc.instance.qbc.torrents_properties(torrent_hash=row.torrent.hash).get("comment") or ""
+        return row.comment
+
     def comment_candidates(self, site_id, row):
         """使用下载器备注中的详情线索，备注不匹配 Hash 时绝不建立关联。"""
         comment = row.comment
@@ -300,6 +318,8 @@ class Gateway:
     def resolve_site(self, host: str) -> int | None:
         """精确 Tracker 映射优先，其次使用已配置站点域名的子域匹配。"""
         explicit = [p.site_id for p in self.policies.values() if p.site_id in self.sites and host in p.tracker_hosts]
+        if len(explicit) > 1:
+            return None
         if len(explicit) == 1:
             return explicit[0]
         matches = []
@@ -310,20 +330,26 @@ class Gateway:
                 matches.append(site["id"])
         return matches[0] if len(matches) == 1 else None
 
-    def snapshot(self, name: str, manifests: bool = False, error_only: bool = False, hashes=None) -> list[Snapshot]:
+    def snapshot(self, name: str, manifests: bool = False, error_only: bool = False, hashes=None, quick=False) -> list[Snapshot]:
         """获取累计做种时间和所有 Tracker，删文件预览额外读取完整文件清单。"""
         service = self.service(name)
         instance = service.instance
         preferences = {}
+        archive_check = quick and self.review and self.review.archive_target == name
         if service.type == "qbittorrent":
             if manifests:
                 preferences = instance.qbc.app_preferences()
             rows = instance.qbc.torrents_info(**({'torrent_hashes': '|'.join(hashes)} if hashes else {}))
         else:
-            fields = ["hashString", "name", "status", "labels", "totalSize", "percentDone",
+            fields = ["id", "hashString", "name", "status", "labels", "totalSize", "percentDone",
                       "leftUntilDone", "secondsSeeding", "uploadRatio", "downloadDir",
-                      "error", "errorString", "trackerStats", "comment", "addedDate", "downloadedEver", "uploadedEver", "rateDownload", "rateUpload"]
-            if manifests:
+                      "error", "errorString", "trackerStats", "comment", "addedDate", "downloadedEver", "uploadedEver", "rateDownload", "rateUpload",
+                      "peersConnected", "peersGettingFromUs", "peersSendingToUs"]
+            if hashes and self.review and self.review.duplicate_downloader and name == self.review.archive_target:
+                fields.extend(['startDate', 'doneDate', 'haveValid', 'haveUnchecked'])
+            if archive_check:
+                fields.extend(["files", "wanted"])
+            elif manifests:
                 fields.append("files")
             rows = instance.trc.get_torrents(arguments=fields, **({'ids': list(hashes)} if hashes else {}))
         result = []
@@ -332,7 +358,8 @@ class Gateway:
             h = item.get("hash" if qb else "hashString")
             if not h:
                 raise RuntimeError("下载器返回了缺少身份的任务")
-            raw_trackers = ([] if error_only and qb and item.get('state') not in {'error', 'missingFiles', 'stalledDL', 'metaDL', 'forcedMetaDL'}
+            raw_trackers = ([{'url': item.get('tracker') or '', 'status': None}] if quick and qb
+                            else [] if error_only and qb and item.get('state') not in {'error', 'missingFiles', 'stalledDL', 'metaDL', 'forcedMetaDL'}
                             else instance.qbc.torrents_trackers(torrent_hash=h) if qb else item.get("trackerStats", []))
             trackers, complete = {}, True
             errors = [str(item.get('errorString') or '')] if not qb else []
@@ -342,13 +369,23 @@ class Gateway:
                     continue
                 host = (urlsplit(url).hostname or "").lower()
                 success = (tracker.get("status") == 2) if qb else tracker.get("lastAnnounceSucceeded")
+                if quick and qb:
+                    success = None
                 if not success:
                     errors.append(str(tracker.get('msg' if qb else 'lastAnnounceResult') or ''))
                 site_id = self.resolve_site(host)
                 if site_id is None:
                     complete = False
                     continue
-                trackers.setdefault(site_id, []).append({"success": success,
+                failed = (tracker.get('status') in (4, 5) and type(tracker.get('tier')) is int
+                          and tracker.get('tier') >= 0) if qb else (
+                    tracker.get('hasAnnounced') is True and tracker.get('lastAnnounceSucceeded') is False
+                    and tracker.get('lastAnnounceTimedOut') is False)
+                trackers.setdefault(site_id, []).append({"success": success, "host": host, "failed": failed,
+                    "time": numeric(tracker.get('lastAnnounceTime')) if not qb else None,
+                    "announced": tracker.get("hasAnnounced") if not qb else None,
+                    "timed_out": tracker.get("lastAnnounceTimedOut") if not qb else None,
+                    "leeches": tracker.get("num_leeches") if qb else None,
                     "message": tracker.get("msg" if qb else "lastAnnounceResult", "")})
             seed = numeric(item.get("seeding_time" if qb else "secondsSeeding"))
             ratio = numeric(item.get("ratio" if qb else "uploadRatio"))
@@ -382,7 +419,22 @@ class Gateway:
             error_message = '，'.join(dict.fromkeys(v for v in errors if v))
             error_message = re.sub(r'https?://[^\s<>]+', '[Tracker 地址已隐藏]', error_message)
             error_message = re.sub(r'(?i)(passkey|token|api[-_]?key|authorization|cookie)\s*[:=]\s*[^\s,，]+', r'\1=[已隐藏]', error_message)[:2000]
+            suspect = False
+            if archive_check and not qb and torrent.completed and item.get('status') in (5, 6):
+                from .manifests import archive_mismatch
+                rules = [m for m in self.review.mappings if m.downloader == name]
+                mapping = [(m.target, m.source) for m in rules] or service.config.path_mapping
+                suspect = archive_mismatch(item, path, mapping)
             result.append(Snapshot(torrent, path, trackers, paths, str(item.get("comment") or ""),
+                archive_files_suspect=suspect,
+                completed_at=numeric(item.get('completion_on') if qb else item.get('doneDate')),
+                started_at=None if qb else numeric(item.get('startDate')),
+                force_start=item.get('force_start') if qb else None,
+                archive_verified=(not qb and item.get('error') == 0 and item.get('haveUnchecked') == 0
+                                  and item.get('haveValid') == item.get('totalSize')),
+                idle_peers=all(type(item.get(k)) is int and item.get(k) == 0 for k in (
+                    ('num_leechs','num_seeds') if qb else
+                    ('peersConnected','peersGettingFromUs','peersSendingToUs'))),
                 client_state=str(item.get('state') or '') if qb else str(item.get('status', '')),
                 progress=progress, added_at=numeric(item.get('added_on') if qb else item.get('addedDate')),
                 downloaded=numeric(item.get('downloaded') if qb else item.get('downloadedEver')),
@@ -390,6 +442,9 @@ class Gateway:
                 total_size=numeric(item.get('total_size') if qb else item.get('totalSize')),
                 download_speed=numeric(item.get('dlspeed') if qb else item.get('rateDownload')),
                 upload_speed=numeric(item.get('upspeed') if qb else item.get('rateUpload')),
+                task_id=item.get('id') if not qb else None,
+                temporary=str(item.get('download_path') or '') if qb else '',
+                content_path=str(item.get('content_path') or '') if qb else '',
                 category=str(item.get('category') or ''), managed=bool(getattr(settings, 'TORRENT_TAG', '') and settings.TORRENT_TAG in tags),
                 error_message=error_message, has_error=(str(item.get('state', '')).lower() in {'error', 'missingfiles'} if qb else item.get('error', 0) != 0)))
         return result
@@ -416,6 +471,14 @@ class Gateway:
         actual = read()
         if not set(add).issubset(actual) or set(remove) & actual:
             raise RuntimeError('标签更新未确认')
+
+    def inspect(self, row, *, blocks=True):
+        """只在候选核验时取分块信息。"""
+        from .manifests import Manifest, inspect_snapshot
+        try:
+            return inspect_snapshot(self.service(row.torrent.downloader), row, self.review, blocks=blocks)
+        except Exception:
+            return Manifest()
 
     def inventory(self) -> tuple[list[Snapshot], bool]:
         """读取所有已配置下载器的文件引用，任一不可读取即判定清单不完整。"""
@@ -492,8 +555,8 @@ class Gateway:
             return True
         if action == "pause":
             return instance.stop_torrents(ids=[torrent.hash]) is True
-        if action in {"delete", "deletefile"}:
-            return instance.delete_torrents(delete_file=action == "deletefile", ids=[torrent.hash]) is True
+        if action == "delete":
+            return instance.delete_torrents(delete_file=False, ids=[torrent.hash]) is True
         raise ValueError("不支持的动作")
 
     def confirm(self, torrent: Torrent, action: str, paths: list[str]) -> bool:
@@ -505,7 +568,9 @@ class Gateway:
         else:
             rows = instance.trc.get_torrents(ids=[torrent.hash], arguments=["hashString", "status", "labels"])
         if action in {"delete", "deletefile"}:
-            return not rows and (action == "delete" or bool(paths) and not any(os.path.exists(p) for p in paths))
+            return (isinstance(rows, Sequence) and not isinstance(rows, (str, bytes, bytearray))
+                    and len(rows) == 0 and (action == "delete" or bool(paths)
+                                            and not any(os.path.exists(p) for p in paths)))
         if not rows:
             return False
         item = rows[0]
@@ -514,3 +579,30 @@ class Gateway:
             return "清理候选" in ([v.strip() for v in tags.split(",")] if isinstance(tags, str) else tags)
         return (str(item.get("state", "")).lower().startswith(("paused", "stopped"))
                 if service.type == "qbittorrent" else item.get("status") == 0)
+
+    def references(self, stopped, skip_hash=None):
+        """回收前对所有下载器重新列文件，包括未选、临时和跨目录硬链接。"""
+        from .file_guard import download_references
+        return download_references(self.helper, stopped, self.review.downloaders, self.review.mappings,
+                                   self.review.archive_target, skip_hash)
+
+    def task_references(self, row, detail, stopped, force):
+        """从本轮索引列出真实的共享端。执行时强制重建，只有身份明确的任务才可退出。"""
+        from .file_guard import download_references
+        if not detail.mapped:
+            return None
+        if force or not hasattr(self, '_task_index'):
+            owners = {}
+            names = set(self.review.downloaders) | {row.torrent.downloader}
+            _, complete = download_references(self.helper, stopped, names, self.review.mappings, owners=owners)
+            self._task_index = owners if complete else None
+        if self._task_index is None:
+            return None
+        holders = set()
+        for ref in detail.references:
+            holders.update(self._task_index.get(ref, ()))
+        self_key = row.torrent.downloader, row.torrent.hash
+        if self_key not in holders:
+            return None
+        holders.discard(self_key)
+        return sorted(holders)

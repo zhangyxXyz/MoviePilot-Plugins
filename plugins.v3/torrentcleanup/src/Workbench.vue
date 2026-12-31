@@ -1,11 +1,13 @@
 <script setup>
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import ReviewPanel from './ReviewPanel.vue'
 import TaskEditor from './TaskEditor.vue'
 import { orderedIds, actionName, canExecute, dateTime, errorText, formatBytes, modeName, stateName, tags, unwrap } from './utils'
 
 const props = defineProps({ api: { type: Object, default: () => ({}) }, pluginId: { type: String, default: 'TorrentCleanup' } })
 const emit = defineEmits(['action'])
 const state = ref({ config: { enabled: false, tasks: [], sites: [] }, options: { sites: [], downloaders: [] }, plans: {}, runs: [], runtime: {}, bindings: [] })
+const area = ref('cleanup')
 const selected = ref(''), tab = ref('preview'), loading = ref(false), saving = ref(false), error = ref(''), info = ref('')
 const downloaderFilter = ref('')
 const autoLoaded = new Set()
@@ -13,7 +15,7 @@ const editor = ref(false), editorTask = ref({}), settingsOpen = ref(false), sett
 const onlyEligible = ref(false), confirmOpen = ref(false), deleteOpen = ref(false), bindOpen = ref(false)
 const bindDraft = ref({}), now = ref(Date.now() / 1000), toast = inject('moviepilot:toast', null)
 const hrConfirm = ref(null)
-const dragged = ref('')
+const dragged = ref(''), railOpen = ref(false)
 async function resolveHR() {
   try { await post('/hr/resolve', hrConfirm.value); hrConfirm.value = null; notify('确认已保存，已排队更新保护状态'); await refresh(true) } catch {}
 }
@@ -42,7 +44,7 @@ watch(downloaderFilter, () => { if (!visibleTasks.value.some(t => t.id === selec
 watch([selected, showPreview], () => { tab.value = showPreview.value ? 'preview' : 'history'; ensureSnapshot() })
 async function ensureSnapshot() {
   const id = selected.value, key = `${id}:${state.value.config.revision}`
-  if (!showPreview.value || !id || plan.value || busy.value || autoLoaded.has(key) || state.value.error) return
+  if (area.value !== 'cleanup' || !showPreview.value || !id || plan.value || busy.value || autoLoaded.has(key) || state.value.error) return
   autoLoaded.add(key)
   try { unwrap(await props.api.post(`${base.value}/tasks/${id}/preview`, {})); await refresh(true) }
   catch (e) { error.value = errorText(e) }
@@ -64,6 +66,12 @@ async function post(path, payload = {}) {
   saving.value = true; error.value = ''
   try { const result = unwrap(await props.api.post(`${base.value}${path}`, payload)); emit('action'); return result }
   catch (e) { error.value = errorText(e); toast?.error?.(error.value); info.value = error.value; throw e } finally { saving.value = false }
+}
+async function saveReview(values, done, fail) {
+  try { await post('/review/settings', values); done(); await refresh(); notify('设置已保存，未触发执行') } catch (e) { fail(errorText(e)) }
+}
+async function checkReview(kind) {
+  try { await post('/review/' + kind + '/preview'); await refresh(); notify('只读检查已排队') } catch {}
 }
 function openEditor(value = {}) { editorTask.value = value; editor.value = true }
 async function sortTasks(from, to) {
@@ -149,15 +157,25 @@ onUnmounted(() => clearInterval(timer))
 
 <template>
   <div class="cleanup-workbench">
-    <header class="cleanup-header"><div class="d-flex align-center ga-3"><VAvatar color="primary" variant="tonal" rounded="lg" size="44"><VIcon icon="mdi-delete-outline" /></VAvatar><div><h2 class="text-h5 font-weight-bold">种子清理</h2><div class="text-body-2 text-medium-emphasis">按站点保留 · 有依据地清理</div></div></div>
+    <header class="cleanup-header"><div class="d-flex align-center ga-3"><VAvatar color="primary" variant="tonal" rounded="lg" size="44"><VIcon icon="mdi-delete-outline" /></VAvatar><div><h2 class="text-h5 font-weight-bold">种子清理</h2><div class="text-body-2 text-medium-emphasis cleanup-subtitle">{{ state.config.enabled ? '总开关已开启' : '总开关已关闭' }} · {{ tasks.length }} 个清理任务</div></div></div>
       <div class="d-flex align-center ga-2 flex-wrap">
         <VBtn icon="mdi-refresh" variant="text" aria-label="刷新" :loading="loading" @click="refresh()" /><VBtn variant="outlined" prepend-icon="mdi-cog-outline" @click="openSettings">站点与保护</VBtn></div>
     </header>
     <VAlert v-if="error || state.error" type="error" variant="tonal" class="mb-4" closable @click:close="error = ''; state.error = ''">{{ error || state.error }}</VAlert>
-    <VAlert v-if="!state.config.enabled" type="info" variant="tonal" class="mb-4" density="compact">当前仅可预览和核验，启用“站点与保护”的总开关后，已启用任务才按计划执行。</VAlert>
-    <div class="cleanup-layout">
+    <VAlert v-if="!state.config.enabled" type="info" variant="tonal" class="mb-4" density="compact">总开关已关闭。现在只可预览和核验，可在「站点与保护」中启用。</VAlert>
+    <VTabs v-model="area" class="cleanup-tabs mb-4" color="primary" aria-label="种子清理功能">
+      <VTab value="cleanup">清理任务</VTab><VTab value="patrol">辅种巡检</VTab><VTab value="archive">旧版回收</VTab><VTab value="unregistered">失效退种</VTab>
+    </VTabs>
+    <ReviewPanel v-if="area !== 'cleanup'" :key="area" :kind="area" :state="state" :saving="saving" @save="saveReview" @preview="checkReview" />
+    <div v-else class="cleanup-layout">
       <aside class="cleanup-task-list">
-        <VSelect v-model="downloaderFilter" :items="[{ title: '全部下载器', value: '' }, ...state.options.downloaders]" label="按下载器查看" density="compact" hide-details class="mb-3" />
+        <div class="task-chooser">
+        <VSelect v-model="downloaderFilter" :items="[{ title: '全部下载器', value: '' }, ...state.options.downloaders]" label="按下载器查看" density="compact" hide-details />
+        <VBtn variant="tonal" color="primary" prepend-icon="mdi-plus" @click="openEditor()">新建任务</VBtn>
+        </div>
+        <VSelect v-if="visibleTasks.length" class="compact-picker" label="选择清理任务" v-model="selected" :items="visibleTasks" item-title="name" item-value="id" density="compact" hide-details @update:model-value="onlyEligible = false" />
+        <VBtn v-if="visibleTasks.length" class="compact-order" variant="text" size="small" :append-icon="railOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'" :aria-expanded="railOpen" @click="railOpen = !railOpen">{{ railOpen ? '收起任务列表' : '查看与排序' }} · {{ visibleTasks.length }}</VBtn>
+        <div class="task-cards" :class="{ 'show-list': railOpen }">
         <div v-for="(entry, index) in visibleTasks" :key="entry.id" class="task-row" :class="{ selected: selected === entry.id }" :draggable="!saving" @dragstart="startTaskDrag($event, entry.id)" @dragend="dragged = ''" @dragover.prevent @drop.prevent="sortTasks(dragged, entry.id); dragged = ''">
         <button class="task-button" :class="{ selected: selected === entry.id }" @click="selected = entry.id; onlyEligible = false">
           <div class="d-flex align-center justify-space-between ga-2"><VIcon icon="mdi-drag-vertical" size="18" class="task-drag-handle" /><strong class="flex-grow-1" :title="entry.name">{{ entry.name }}</strong><VChip size="x-small" :color="entry.enabled ? 'success' : 'default'">{{ entry.enabled ? '启用' : '停用' }}</VChip></div>
@@ -167,7 +185,7 @@ onUnmounted(() => clearInterval(timer))
         <div class="task-order"><VBtn icon="mdi-arrow-up" size="x-small" variant="text" :aria-label="`上移 ${entry.name}`" :title="`上移 ${entry.name}`" :disabled="saving || index === 0" @click="moveTask(entry.id, -1)" /><VBtn icon="mdi-arrow-down" size="x-small" variant="text" :aria-label="`下移 ${entry.name}`" :title="`下移 ${entry.name}`" :disabled="saving || index === visibleTasks.length - 1" @click="moveTask(entry.id, 1)" /><VBtn icon="mdi-pencil" size="x-small" variant="text" aria-label="编辑任务" @click.stop="openEditor(entry)" /></div>
         </div>
         <div v-if="!tasks.length" class="pa-5 text-body-2 text-medium-emphasis">先添加一个任务，选择下载器和需要管理的站点。</div>
-        <VBtn block variant="tonal" color="primary" prepend-icon="mdi-plus" class="mt-3" @click="openEditor()">新建任务</VBtn>
+        </div>
       </aside>
       <main class="cleanup-detail">
         <template v-if="task">
@@ -187,7 +205,7 @@ onUnmounted(() => clearInterval(timer))
           <VAlert v-if="runtime.status === 'failed'" type="error" variant="tonal" class="mt-4">{{ runtime.message }}</VAlert>
           <div v-if="showPreview && tab === 'preview'">
             <div v-if="plan" class="preview-caption"><span>检查时间：{{ dateTime(plan.created_at) }} · {{ busy ? '正在刷新，以下为上次结果' : planExpired ? '历史预览仍可查看，执行前需重新检查（已超过 15 分钟）' : '执行前将再次复核' }}</span><VSwitch v-model="onlyEligible" label="只看可处理" hide-details density="compact" color="primary" /></div>
-            <VDataTable v-if="plan" :headers="headers" :items="items" :items-per-page="10" item-value="hash" density="comfortable" no-data-text="没有符合当前视图的任务" class="cleanup-table">
+            <VDataTable v-if="plan" items-per-page-text="每页显示" page-text="{0}–{1} / {2}" :headers="headers" :items="items" :items-per-page="10" item-value="hash" density="comfortable" no-data-text="没有符合当前视图的任务" class="cleanup-table">
               <template #item.name="{ item }"><div class="torrent-name">{{ item.name }}</div><div class="text-caption text-medium-emphasis">{{ formatBytes(item.size) }} · {{ item.site_ids.map(siteName).join('、') || '站点未识别' }}<div>{{ stateName(item.client_state, state.options.downloaders.find(d => d.value === task.downloader)?.type) }} · 下载进度 {{ item.download_progress ?? '未知' }}%</div><div v-if="item.error_message">错误信息：{{ item.error_message }}</div></div></template>
               <template #item.seed_hours="{ item }">{{ item.seed_hours == null ? '未知' : `${item.seed_hours} h` }}</template>
               <template #item.ratio="{ item }">{{ item.ratio == null ? '未知' : Number(item.ratio).toFixed(2) }}</template>
@@ -205,12 +223,14 @@ onUnmounted(() => clearInterval(timer))
     <VDialog v-model="settingsOpen" max-width="1080" scrollable><VCard><VToolbar color="transparent"><VToolbarTitle>站点适配与保护</VToolbarTitle><VSpacer /><VBtn color="primary" :loading="saving" @click="saveSettings">保存</VBtn><VBtn icon="mdi-close" aria-label="关闭站点设置" @click="settingsOpen = false" /></VToolbar><VDivider /><VCardText>
       <VAlert type="info" variant="tonal" class="mb-4">站点列表实时读取 MoviePilot 的“站点管理”（当前 {{ state.options.sites.length }} 个）。新增或修改站点后重新打开本页即可同步，网站地址与登录凭据仍在站点管理中维护。</VAlert>
       <div class="d-flex ga-6 flex-wrap align-start"><VSwitch v-model="settingsDraft.enabled" label="启用定时任务和手动执行" hide-details inset color="primary" /><VSwitch v-model="settingsDraft.show_sidebar" label="显示侧栏入口" hide-details inset color="primary" /><VSwitch v-model="settingsDraft.show_preview" label="显示候选预览" hide-details inset color="primary" /></div>
-      <VAlert type="info" variant="tonal" class="my-4">H&R 识别与解除条件在助手中配置，清理任务各自选择保护标签，选用 H&R 标签后会跟随改名。</VAlert>
+      <VAlert type="info" variant="tonal" class="my-4">考核与手工保护标签始终有效。要读取 H&R 助手的个人核验结果，请到辅种巡检的「范围与策略」中启用。</VAlert>
       <p class="text-caption text-medium-emphasis mt-2 mb-4">关闭候选预览不影响定时执行，结果可在执行记录中查看。</p>
       <VExpansionPanels variant="accordion"><VExpansionPanel v-for="site in settingsDraft.sites" :key="site.site_id"><VExpansionPanelTitle>{{ siteName(site.site_id) }}<VChip class="ml-2" size="x-small" :color="site.verification === 'unsupported' ? 'warning' : 'success'">{{ site.verification === 'unsupported' ? '详情未适配' : site.verification === 'mteam' ? '馒头 API 已配置' : 'NexusPHP 已配置' }}</VChip></VExpansionPanelTitle><VExpansionPanelText><VRow>
         <VCol cols="12"><p class="text-caption text-medium-emphasis">MoviePilot 已有认证：{{ state.options.sites.find(s => s.value === site.site_id)?.auth_types?.join(' / ') || '未配置' }}。已有认证不代表本站已接入详情核验适配。</p></VCol>
         <VCol cols="12"><div class="text-subtitle-1 mb-2">域名与身份</div><p class="text-body-2 text-medium-emphasis">网站：{{ state.options.sites.find(s => s.value === site.site_id)?.domain }}。网站地址、Cookie / API Key、请求头和代理沿用 MoviePilot 站点管理，无需重复填写凭据。</p></VCol>
         <VCol cols="12"><VCombobox v-model="site.tracker_hosts" multiple chips closable-chips label="关联 Tracker 域名" hint="网站子域自动匹配，Tracker 域名不同时在此补充，仅填主机名，可配置多个，不填完整链接或 passkey。" persistent-hint /></VCol>
+        <VCol cols="12"><VSelect v-model="site.hr_mode" label="未使用 H&R 助手时的保护" :items="[{ title: '待核验，保留', value: 'unknown' }, { title: '已明确无需考核', value: 'none' }, { title: '按本地累计做种保护', value: 'minimum' }, { title: '由助手管理，等待核验', value: 'managed' }]" /></VCol>
+        <VCol cols="12" v-if="site.hr_mode === 'minimum'"><VTextField v-model.number="site.min_seed_hours" type="number" min="1" label="本地累计做种保护（小时）" /></VCol>
         <VCol cols="12"><VSelect v-model="site.verification" label="站点详情复核" :items="[{ title: '未适配：失效结果保持未知', value: 'unsupported' }, { title: 'NexusPHP：使用 MoviePilot 中的 Cookie', value: 'nexusphp' }, { title: '馒头 API：复用 MoviePilot API Key（x-api-key）', value: 'mteam' }]" /></VCol>
         <VCol cols="12"><VBtn variant="tonal" size="small" @click="Object.assign(site, { verification: 'nexusphp', auto_discover: true, search_url_template: '/torrents.php?search={keyword}&search_area=0&search_mode=0&incldead=0', detail_path: '/details.php', detail_id_param: 'id' })">填入 NexusPHP 标准规则</VBtn><p class="text-caption text-medium-emphasis mt-2">适用于兼容 NexusPHP 的站点（已验证 CARPT、观众），填入后仍可修改。馒头使用独立 API，不能套用此规则。</p></VCol>
         <VCol v-if="site.verification === 'mteam'" cols="12"><VTextField v-model="site.api_url" label="API 服务地址（可留空自动推导）"  :placeholder="state.options.sites.find(s => s.value === site.site_id)?.api_url || 'https://api.m-team.cc/api'" hint="留空复用宿主索引 API，凭据读取站点管理，鉴权失败保持未知，缺少 Hash 可启用下方种子文件核验。" persistent-hint /></VCol>
@@ -269,4 +289,30 @@ onUnmounted(() => clearInterval(timer))
 @media(max-width:700px){.detail-header,.cleanup-content-card{padding:16px}.detail-header{flex-wrap:wrap}}
 .rail-tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.rail-details{display:grid;gap:4px;margin-top:6px}.rail-row{display:grid;grid-template-columns:64px minmax(0,1fr);align-items:center;gap:6px;min-height:24px}.rail-pill{display:inline-block;justify-self:start;max-width:100%;min-width:0;padding:2px 8px;border-radius:999px;background:rgba(var(--v-theme-primary),.09);border:1px solid rgba(var(--v-theme-primary),.12);color:rgb(var(--v-theme-on-surface));font-size:11px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}.rail-label,.rail-neutral{background:rgba(var(--v-theme-on-surface),.04);border-color:rgba(var(--v-theme-on-surface),.07);color:rgba(var(--v-theme-on-surface),.65)}.rail-accent{color:rgb(var(--v-theme-primary))}.rail-warn{color:rgb(var(--v-theme-warning));background:rgba(var(--v-theme-warning),.08);border-color:rgba(var(--v-theme-warning),.15)}
 .task-button strong{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.task-order{margin-top:2px}.task-row .task-button{padding:14px 14px 6px}
+
+.task-chooser { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 12px; }
+.task-chooser .v-btn { padding-inline: 10px; }
+.compact-picker, .compact-order { display: none; }
+.cleanup-tabs :deep(.v-tab) { min-width: 0; letter-spacing: 0; }
+.detail-header > div { min-width: 0; overflow-wrap: anywhere; }
+@media(max-width:700px){
+  .cleanup-header { flex-direction: row; align-items: center; gap: 4px; margin-bottom: 12px; }
+  .cleanup-header .v-avatar, .cleanup-subtitle { display: none; }
+  .cleanup-header .v-btn { padding-inline: 10px; }
+  .cleanup-tabs :deep(.v-tab) { flex: 1 1 25%; padding-inline: 3px; font-size: 13px; }
+  .cleanup-layout { gap: 12px; grid-template-columns: minmax(0,1fr); }
+  .cleanup-task-list { max-height: none; overflow: visible; }
+  .compact-picker { display: grid; width: 100%; }
+  .compact-order { display: flex; margin: 4px auto 0; }
+  .task-cards:not(.show-list) { display: none; }
+  .task-cards.show-list { max-height: 50vh; overflow-y: auto; }
+  .detail-header { gap: 6px; margin-bottom: 12px; }
+  .summary-grid { gap: 8px; margin-bottom: 12px; }
+  .summary-grid > div { min-height: auto; padding: 12px; }
+  .summary-grid span { margin-bottom: 4px; }
+  .summary-grid strong { overflow-wrap:anywhere; font-size: 18px; }
+  .cleanup-content-card { padding: 12px; }
+  .tab-toolbar .v-btn { padding-inline: 10px; }
+  .tab-toolbar :deep(.v-tab) { min-width: 0; letter-spacing: 0; padding-inline: 8px; }
+}
 </style>

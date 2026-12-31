@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from .policy import Decision, Torrent, Observation, build_plan, evaluate, file_deletion_guard, observe
 from .download_errors import assess_download_error
 from .conditions import assess_conditions
+from .hr_labels import FIXED_LABELS, blocked_tags, protection, protection_tags
 
 
 class Engine:
@@ -16,21 +17,20 @@ class Engine:
     def __init__(self, gateway, read, save, stopped):
         """绑定本轮网关、持久化入口和中断标志。"""
         self.gateway, self.read, self.save, self.stopped = gateway, read, save, stopped
+        self.review = getattr(gateway, 'review', None)
+        self.protected = FIXED_LABELS | protection_tags()
         if hasattr(gateway, "configure_verification"):
             gateway.configure_verification(read, save, stopped)
 
     def assess(self, task, row, observations: dict, bindings: dict, force=False):
         """复核单个任务，保存连续观察的累计信息并输出可读证据。"""
         torrent = row.torrent
-        from .hr_labels import protection_tags
-        helper_labels = protection_tags()
-        protected = set(task.protect_tags)
-        # Only tasks opting into an assistant label follow its current/renamed labels.
-        if protected & helper_labels:
-            protected |= helper_labels
-        task = task.model_copy(update={'hr_local_conditions': False, 'error_protect_unknown_hr': False,
+        # 暂停和回收分别请求授权，标签永远优先。
+        protected = self.protected.union(task.protect_tags)
+        task = task.model_copy(update={'hr_local_conditions': False, 'error_protect_unknown_hr': True,
                                        'protect_tags': sorted(protected)})
-        torrent = replace(torrent, hr=False)
+        if self.review and self.review.use_hr:
+            torrent = replace(torrent, hr=bool(protection(row, True, protected, pause=task.action == 'pause')))
         import copy
         row = copy.copy(row)
         row.torrent = torrent
@@ -52,6 +52,24 @@ class Engine:
                     else assess_conditions(task, row, observations, evidence, records, time.time()) if task.mode == 'conditions'
                     else evaluate(task.rule(), torrent, evidence, records, time.time()))
         additional = []
+        if task.action in {'pause', 'delete', 'deletefile'}:
+            if not torrent.sites_complete or not torrent.site_ids:
+                additional.append('站点归属待核验')
+            if torrent.hr is not False:
+                additional.append('考核尚未解除或缺少证据')
+            if getattr(row, 'client_state', '').lower() in {
+                    '1', '2', 'checkingdl', 'checkingup', 'checkingresumedata', 'moving',
+                    '0', 'stoppedup', 'pausedup', 'stoppeddl', 'pauseddl'}:
+                additional.append('校验、移动或已经暂停的任务需人工确认')
+            if blocked_tags(torrent.tags, protected):
+                additional.append('保留受保护或交接中的任务')
+            if self.review and not (row.managed or {'已整理', '转移做种'}.intersection(torrent.tags)):
+                additional.append('来源未核实，不能自动处置手工任务')
+            if self.review and (row.download_speed != 0 or row.upload_speed != 0):
+                additional.append('仍有传输或速度不明，本轮保留')
+            if self.review and task.action == 'deletefile':
+                # 下载器“连文件删除”会波及未选文件，统一留待逐文件复核。
+                additional.append('整种连文件删除已锁定，请改为只退任务。旧版文件需在旧版回收中逐项复核')
         if task.categories and getattr(row, 'category', '') not in task.categories:
             additional.append('不在选定分类内')
         if task.only_moviepilot and not getattr(row, 'managed', False):
@@ -68,6 +86,22 @@ class Engine:
             additional.append("不在选定目录范围")
         if task.action == "mark" and "清理候选" in torrent.tags:
             additional.append("已经标记为清理候选")
+        if self.review and decision.eligible and not additional and task.action == 'delete':
+            detail = self.gateway.inspect(row, blocks=False)
+            missing = row.client_state.lower() in {'error', 'missingfiles'}
+            if not detail.mapped or detail.temporary:
+                additional.append('目录未核实或仍有临时文件，保留任务')
+            elif missing and any(ref.startswith('inode:') for ref in detail.references):
+                additional.append('仍有可恢复文件，保留任务')
+            elif not missing and not detail.selected_complete:
+                additional.append('选集或下载数据待恢复，保留任务')
+            else:
+                holders = self.gateway.task_references(row, detail, self.stopped, force)
+                if holders is None:
+                    additional.append('无法核实全部下载器的文件引用')
+                elif holders:
+                    other = '、'.join(f'{name} {h[:12]}' for name, h in holders)
+                    decision = replace(decision, reasons=decision.reasons + (f'共用文件的任务 {other}，只退出本任务并保留文件',))
         if additional:
             decision = replace(decision, eligible=False, reasons=decision.reasons + tuple(additional))
         return decision, [asdict(e) for e in evidence.values()]
@@ -86,13 +120,14 @@ class Engine:
         report(phase="download", message="正在读取下载器任务")
         observations = self.read("observations") or {}
         bindings = self.read("bindings") or {}
-        rows = self.gateway.snapshot(task.downloader, manifests=task.action == "deletefile", error_only=task.mode == 'download_error')
+        needs_inventory = task.action == "deletefile" and not self.review
+        rows = self.gateway.snapshot(task.downloader, manifests=needs_inventory, error_only=task.mode == 'download_error')
         rows = [row for row in rows if task.all_sites or not row.torrent.site_ids or row.torrent.site_ids.intersection(task.site_ids)]
         report(total=len(rows), phase="inventory" if task.action == "deletefile" else "verify",
                message="正在检查跨下载器文件引用" if task.action == "deletefile" else "开始逐项核验")
         if task.mode == "invalid" and hasattr(self.gateway, "verification_priority"):
             rows.sort(key=self.gateway.verification_priority)
-        inventory, complete = (self.gateway.inventory() if task.action == "deletefile" else ([], False))
+        inventory, complete = (self.gateway.inventory() if needs_inventory else ([], False))
         candidates, details = [], {}
         for index, row in enumerate(rows):
             if self.stopped():
@@ -102,7 +137,7 @@ class Engine:
                 continue
             report(completed=index, phase="verify", message="正在核验种子", current_name=row.torrent.name)
             decision, evidence = self.assess(task, row, observations, bindings)
-            if task.action == "deletefile":
+            if needs_inventory:
                 reason = file_deletion_guard(row.torrent, [r.torrent for r in inventory], complete)
                 if reason:
                     decision = replace(decision, eligible=False, reasons=decision.reasons + (reason,))
@@ -117,6 +152,7 @@ class Engine:
             row, evidence = details[torrent.hash]
             items.append({"hash": torrent.hash, "name": torrent.name, "size": torrent.size,
                           "seed_hours": None if torrent.seed_seconds is None else round(torrent.seed_seconds / 3600, 2),
+                          "added_at": getattr(row, "added_at", None),
                           "ratio": torrent.ratio, "site_ids": sorted(torrent.site_ids),
                           "eligible": decision.eligible, "reasons": list(decision.reasons),
                           "evidence": evidence, "path": row.path,
@@ -134,6 +170,8 @@ class Engine:
         """仅处理有效预览中的候选，逐项复核、保存意图并确认结果。"""
         if plan.get("revision") != revision or plan.get("task_id") != task.id:
             raise ValueError("配置已变化，请重新预览")
+        if self.review and task.action == 'deletefile':
+            raise ValueError('整种连文件删除已锁定，请使用旧版回收')
         if not 0 <= time.time() - plan.get("created_at", 0) <= 900:
             raise ValueError("预览已过期，请重新预览")
         if plan.get("action") != task.action:
@@ -184,6 +222,8 @@ class Engine:
                         reason = file_deletion_guard(row.torrent, [r.torrent for r in inventory], complete)
                     if row.path != item.get("path") or row.torrent.size != item.get("size"):
                         reason = "下载目录或任务体积已变化，请重新预览"
+                    if getattr(row, 'added_at', None) != item.get('added_at') or sorted(row.torrent.site_ids) != item.get('site_ids'):
+                        reason = '任务重新添加或站点已变化，请重新预览'
                     if not decision.eligible or reason:
                         result["reason"] = reason or "，".join(decision.reasons)
                     elif handled >= task.max_count or handled_bytes + row.torrent.size > task.max_gb * 1024**3:

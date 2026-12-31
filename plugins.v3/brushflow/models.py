@@ -1,8 +1,10 @@
+import math
 import re
+from pathlib import PurePosixPath
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
 
 class BrushTaskOrderPayload(BaseModel):
@@ -26,6 +28,16 @@ def _normalize_optional_positive_number(value):
     except (TypeError, ValueError):
         return value
     return value
+
+
+def _normalize_seed_hours(value):
+    """空白沿用上级规则，只有明确填写 0 才取消累计做种要求。"""
+    if isinstance(value, bool):
+        raise ValueError("累计做种时长须为非负数")
+    return None if value == "" else value
+
+
+SeedHours = Annotated[Optional[float], Field(ge=0, allow_inf_nan=False), BeforeValidator(_normalize_seed_hours)]
 
 
 class BrushTaskPayload(BaseModel):
@@ -57,7 +69,7 @@ class BrushTaskPayload(BaseModel):
     seeder: Optional[str] = None
     timezone_offset: float = 0
     pubtime: Optional[str] = None
-    min_seed_hours: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
+    min_seed_hours: SeedHours = None
     seed_time: Optional[float] = Field(None, gt=0)
     hr_seed_time: Optional[float] = Field(None, gt=0)
     hr_seed_ratio: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
@@ -74,11 +86,13 @@ class BrushTaskPayload(BaseModel):
     save_path: Optional[str] = None
     delete_except_tags: Optional[str] = None
     dedupe_hash: bool = True
+    dedupe_downloaders: list[str] = Field(default_factory=list)
     dedupe_site_id: bool = True
     except_subscribe: bool = True
     proxy_delete: bool = False
     del_no_free: Optional[bool] = None
     qb_category: Optional[str] = None
+    allow_stall_pause: bool = False
     site_hr_active: bool = False
     site_skip_tips: bool = False
     rss_support: bool = False
@@ -90,7 +104,6 @@ class BrushTaskPayload(BaseModel):
         "maxdlspeed",
         "maxdlcount",
         "site_ratio_target",
-        "min_seed_hours",
         "seed_time",
         "hr_seed_time",
         "seed_ratio",
@@ -107,6 +120,13 @@ class BrushTaskPayload(BaseModel):
     def normalize_optional_positive_number(cls, value):
         """兼容旧版用 0 表示未配置的可选正数配置。"""
         return _normalize_optional_positive_number(value)
+
+    @field_validator("dedupe_downloaders")
+    @classmethod
+    def normalize_downloaders(cls, value: list[str]) -> list[str]:
+        if any(not n.strip() or len(n.strip()) > 80 for n in value):
+            raise ValueError("请选择有效的判重下载器")
+        return list(dict.fromkeys(n.strip() for n in value))
 
     @field_validator("name", "downloader")
     @classmethod
@@ -205,10 +225,37 @@ class BrushFlowSettingsPayload(BaseModel):
     global_hr_seed_time: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     global_del_no_free: bool = False
     global_delete_except_tags: str = "MOVIEPILOT,H&R"
+    global_min_retention_hours: int = Field(48, ge=0, le=87600, strict=True)
+    global_queued_retention_hours: int = Field(168, ge=0, le=87600, strict=True)
+    global_stale_demand_hours: int = Field(0, ge=0, le=87600, strict=True)
+    global_on_demand_cleanup: bool = Field(False, strict=True)
+    global_cleanup_mode: Literal["preview","retire","reclaim"] = "preview"
+    global_cleanup_roots: list[str] = Field(default_factory=list)
+    global_iyuu_reclaim: bool = Field(False, strict=True)
+    global_iyuu_grace_hours: int = Field(0, ge=0, le=87600, strict=True)
+    global_stall_after: str = ""
+
+    @field_validator("global_stall_after")
+    @classmethod
+    def valid_start(cls, value):
+        value = value.strip()
+        if value and datetime.fromisoformat(value).tzinfo is None:
+            raise ValueError("起点需带时区")
+        return value
+
+    global_stall_enabled: bool = True
+    global_stall_pause: bool = False
+    global_pause_expired: bool = True
+    global_stall_resume: bool = False
+    global_stall_minutes: int = Field(30, ge=1, le=43200)
+    global_retry_minutes: int = Field(120, ge=1, le=43200)
+    global_retry_limit: int = Field(3, ge=0, le=20)
+    global_stall_notify: bool = False
+    global_stall_reclaim: bool = Field(False, strict=True)
     global_hr_guard_enabled: bool = False
     global_hr_tags: str = ""
     global_inactive_hours: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
-    global_min_seed_hours: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
+    global_min_seed_hours: SeedHours = None
     enabled: bool = True
     show_sidebar_nav: bool = True
     global_disksize: Optional[float] = Field(None, gt=0)
@@ -217,6 +264,13 @@ class BrushFlowSettingsPayload(BaseModel):
     global_maxdlspeed: Optional[float] = Field(None, gt=0)
     global_proxy_delete: bool = False
     global_delete_size_range: Optional[str] = None
+
+    @field_validator("global_stale_demand_hours")
+    @classmethod
+    def validate_demand_hours(cls, value: int) -> int:
+        if 0 < value < 48:
+            raise ValueError("Tracker 观察期至少 48 小时，填 0 关闭")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -232,7 +286,6 @@ class BrushFlowSettingsPayload(BaseModel):
         return normalized
 
     @field_validator(
-        "global_min_seed_hours",
         "global_inactive_hours",
         "global_seed_ratio",
         "global_seed_size",
@@ -268,7 +321,7 @@ class BrushFlowSettingsPayload(BaseModel):
             raise ValueError("请输入数字或数字范围，例如 100 或 50-100")
         if value:
             limits = [float(item) for item in value.split("-")]
-            if any(item <= 0 for item in limits) or (len(limits) > 1 and limits[0] >= limits[1]):
+            if any(not math.isfinite(item) or item <= 0 for item in limits) or (len(limits) > 1 and limits[0] >= limits[1]):
                 raise ValueError("动态删种区间下限必须小于上限")
         return value
 
@@ -277,8 +330,23 @@ class BrushFlowSettingsPayload(BaseModel):
         """启用全局动态删种时要求配置有效体积阈值。"""
         if self.global_proxy_delete and not self.global_delete_size_range:
             raise ValueError("启用全局动态删种时必须设置动态删种阈值")
-        if (self.global_proxy_delete and (self.global_min_seed_hours or self.global_inactive_hours or self.global_del_no_free
-                                              or any(getattr(self, field) for field in ('global_seed_ratio', 'global_seed_size', 'global_download_time', 'global_seed_avgspeed', 'global_hr_seed_time')))
-                and "-" not in self.global_delete_size_range):
+        if self.global_proxy_delete and "-" not in self.global_delete_size_range:
             raise ValueError("全局删除策略需分别设置开始清理和停止清理容量")
+        if self.global_on_demand_cleanup and not (
+            self.global_proxy_delete and self.global_cleanup_mode == "reclaim"
+            and self.global_disksize and math.isfinite(self.global_disksize)
+        ):
+            raise ValueError("按需清理需要开启容量清理、允许回收文件并设置刷流容量上限")
+        if self.global_stall_reclaim and not (
+            self.global_stall_enabled and self.global_stall_pause and self.global_stall_resume
+            and self.global_retry_limit > 0
+        ):
+            raise ValueError("停滞回收需要启用检查、暂停和重试，并允许至少一次重试")
+        if self.global_stall_reclaim or (self.global_proxy_delete and self.global_cleanup_mode == "reclaim"):
+            roots = [PurePosixPath(value) for value in self.global_cleanup_roots]
+            if not roots or any(
+                path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts or "\x00" in str(path)
+                for path in roots
+            ):
+                raise ValueError("回收文件需指定独立刷流目录的绝对路径，不可使用根目录或上级目录")
         return self

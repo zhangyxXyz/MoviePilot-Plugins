@@ -103,7 +103,7 @@ async function save() {
 <section v-show="tab === 'action'" class="editor-section action-panel">
 <VSelect v-model="draft.action" :items="actions" label="满足条件后的动作" hide-details />
 <VAlert v-if="['delete','deletefile'].includes(draft.action)" type="warning" variant="tonal">启用总开关及任务后自动按计划执行，无需打开预览页面。</VAlert>
-<VAlert v-if="draft.action === 'deletefile'" type="info" variant="tonal">删除文件前核实所有下载器的文件引用，共享文件或无法确认时保留。</VAlert>
+<VAlert v-if="draft.action === 'deletefile'" type="info" variant="tonal">整种删除已锁定，请改为仅移除任务。洗版文件在旧版回收中单独核对。</VAlert>
 <div class="field-grid">
 <VTextField v-model="draft.max_count" type="number" min="1" max="100" label="每轮最多处理任务数" hint="这是上限，不是最低任务数。" persistent-hint />
 <VTextField v-model="draft.max_gb" type="number" min="0.1" label="每轮最多处理体积（GiB）" />

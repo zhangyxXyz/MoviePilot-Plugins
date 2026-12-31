@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -41,7 +42,9 @@ from app.schemas.types import EventType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
-from .dedupe import DuplicateTorrent, IdentityUnavailable, content_hashes, detail_keys, inventory
+from .dedupe import (
+    DuplicateTorrent, IdentityUnavailable, adding, check_other_downloaders, content_hashes, detail_keys, inventory,
+)
 
 from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload, BrushTaskOrderPayload, reorder_tasks
 
@@ -95,11 +98,13 @@ TASK_CONFIG_FIELDS = (
     "save_path",
     "delete_except_tags",
     "dedupe_hash",
+    "dedupe_downloaders",
     "dedupe_site_id",
     "except_subscribe",
     "proxy_delete",
     "del_no_free",
     "qb_category",
+    "allow_stall_pause",
     "site_hr_active",
     "site_skip_tips",
     "rss_support",
@@ -128,6 +133,7 @@ LEGACY_SITE_OVERRIDE_FIELDS = {
     "save_path",
     "proxy_delete",
     "qb_category",
+    "allow_stall_pause",
     "site_hr_active",
     "site_skip_tips",
     "del_no_free",
@@ -149,7 +155,13 @@ GLOBAL_LIMIT_FIELDS = (
     "global_maxdlspeed",
 )
 
+STALL_DEFAULTS = {'global_stall_after':'','global_cleanup_mode':'preview','global_cleanup_roots':[],'global_stall_enabled': True, 'global_stall_pause': False, 'global_pause_expired': True, 'global_stall_resume': False, 'global_stall_minutes': 30, 'global_retry_minutes': 120, 'global_retry_limit': 3, 'global_stall_notify': False, 'global_stall_reclaim': False,
+                  'global_iyuu_reclaim': False, 'global_iyuu_grace_hours': 0, 'global_min_retention_hours': 48,
+                  'global_on_demand_cleanup': False, 'global_queued_retention_hours': 168,
+                  'global_stale_demand_hours': 0}
+
 GLOBAL_DYNAMIC_DELETE_FIELDS = (
+    *STALL_DEFAULTS,
     "global_hr_tags",
     "global_hr_guard_enabled",
     "global_del_no_free",
@@ -169,6 +181,7 @@ class BrushTaskConfig:
         self.id = str(config.get("id") or uuid.uuid4().hex)
         self.name = str(config.get("name") or "刷流任务").strip()
         self.dedupe_hash = bool(config.get("dedupe_hash", True))
+        self.dedupe_downloaders = config.get("dedupe_downloaders", [])
         self.dedupe_site_id = bool(config.get("dedupe_site_id", True))
         self.enabled = bool(config.get("enabled", True))
         self.notify = bool(config.get("notify", True))
@@ -192,7 +205,8 @@ class BrushTaskConfig:
         self.seeder = self._clean_text(config.get("seeder"))
         self.timezone_offset = float(self._parse_number(config.get("timezone_offset")) or 0)
         self.pubtime = self._clean_text(config.get("pubtime"))
-        self.min_seed_hours = self._parse_number(config.get("min_seed_hours"))
+        target = config.get("min_seed_hours")
+        self.min_seed_hours = None if isinstance(target, bool) else self._parse_number(target)
         self.seed_time = self._parse_number(config.get("seed_time"))
         self.hr_seed_time = self._parse_number(config.get("hr_seed_time"))
         self.hr_seed_ratio = self._parse_number(config.get("hr_seed_ratio"))
@@ -212,6 +226,7 @@ class BrushTaskConfig:
         self.proxy_delete = bool(config.get("proxy_delete", False))
         self.del_no_free = config.get("del_no_free")
         self.qb_category = self._clean_text(config.get("qb_category"))
+        self.allow_stall_pause = config.get("allow_stall_pause") is True
         self.site_hr_active = bool(config.get("site_hr_active", False))
         self.site_skip_tips = bool(config.get("site_skip_tips", False))
         self.rss_support = bool(config.get("rss_support", False))
@@ -259,7 +274,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.2.9"
+    plugin_version = "6.12.0"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -277,8 +292,18 @@ class BrushFlow(_PluginBase):
         self._config_lock = threading.RLock()
         self._task_context = threading.local()
         self._task_locks: Dict[str, threading.Lock] = {}
-        self._brush_lock = threading.Lock()
+        self._brush_lock = threading.RLock()
+        from .stall import Watch
+        self._watch = Watch()
+        controls = {k: raw_config.get(k, v) for k, v in STALL_DEFAULTS.items()}
+        if controls["global_on_demand_cleanup"]:
+            controls.update({k: raw_config.get(k) for k in
+                             ("global_proxy_delete", "global_delete_size_range", "global_disksize")})
+        parsed = BrushFlowSettingsPayload(**controls)
+        for key in STALL_DEFAULTS:
+            setattr(self, "_" + key, getattr(parsed, key))
         self._global_delete_lock = threading.Lock()
+        self._manual_capacity = None
         self._runtime_lock = threading.Lock()
         self._runtime: Dict[str, dict] = {}
         self._subscribe_infos: Dict[str, List[str]] = {}
@@ -291,7 +316,10 @@ class BrushFlow(_PluginBase):
             if value is None and legacy_config:
                 value = raw_config.get(field.removeprefix("global_"))
             parsed_value = BrushTaskConfig._parse_number(value)
-            setattr(self, f"_{field}", parsed_value if parsed_value and parsed_value > 0 else None)
+            if field == "global_min_seed_hours" and parsed_value == 0 and not isinstance(value, bool):
+                setattr(self, f"_{field}", 0)
+            else:
+                setattr(self, f"_{field}", parsed_value if parsed_value and parsed_value > 0 else None)
         global_proxy_delete = raw_config.get(
             "global_proxy_delete",
             raw_config.get("proxy_delete", False) if legacy_config else False,
@@ -531,6 +559,7 @@ class BrushFlow(_PluginBase):
 
     def stop_service(self) -> None:
         """插件不再维护私有调度器，公共服务由宿主统一停止"""
+        self._enabled = False
         with getattr(self, "_runtime_lock", threading.Lock()):
             for runtime in getattr(self, "_runtime", {}).values():
                 runtime.update({"state": "idle", "operation": None})
@@ -564,6 +593,10 @@ class BrushFlow(_PluginBase):
     def update_settings(self, payload: BrushFlowSettingsPayload) -> schemas.Response:
         """更新插件全局开关并刷新宿主任务调度"""
         global_dynamic_delete_was_enabled = self._global_dynamic_delete_enabled()
+        if not payload.enabled or not payload.global_stall_enabled:
+            self._watch.progress.clear()
+            self._watch.alerts.clear()
+        self._watch.review.clear()
         self._enabled = payload.enabled
         self._show_sidebar_nav = payload.show_sidebar_nav
         for field in GLOBAL_LIMIT_FIELDS:
@@ -600,6 +633,8 @@ class BrushFlow(_PluginBase):
         """创建一个站点与下载器均独立的刷流任务"""
         task_data = payload.model_dump()
         task_data["id"] = uuid.uuid4().hex
+        if "dedupe_downloaders" not in payload.model_fields_set:
+            task_data["dedupe_downloaders"] = list(DownloaderHelper().get_configs())
         task = BrushTaskConfig(task_data)
         if not self._validate_task_reference(task):
             return schemas.Response(success=False, message="站点或下载器配置无效")
@@ -634,6 +669,8 @@ class BrushFlow(_PluginBase):
             return schemas.Response(success=False, message="任务正在执行，请稍后再修改")
         task_data = payload.model_dump()
         task_data["id"] = task_id
+        if "dedupe_downloaders" not in payload.model_fields_set:
+            task_data["dedupe_downloaders"] = self._task_configs[task_id].dedupe_downloaders
         task = BrushTaskConfig(task_data)
         if not self._validate_task_reference(task):
             return schemas.Response(success=False, message="站点或下载器配置无效")
@@ -731,6 +768,7 @@ class BrushFlow(_PluginBase):
         """有保种策略时统一交由共享文件保护执行器删除，避免普通删种绕过保护。"""
         return bool(getattr(self, "_global_hr_tags", "")
                     or getattr(self, "_global_hr_guard_enabled", False)
+                    or (getattr(self, "_global_cleanup_mode", None) == "reclaim" and self._global_dynamic_delete_enabled())
                     or getattr(self, "_global_min_seed_hours", None)
                     or getattr(self, "_global_inactive_hours", None)
                     or getattr(self, "_global_del_no_free", False)
@@ -778,7 +816,7 @@ class BrushFlow(_PluginBase):
 
     def _next_promotion_expiry(self, task: BrushTaskConfig) -> Optional[datetime]:
         """返回任务中下一项未完成下载的促销截止时间"""
-        if not task.del_no_free:
+        if not task.del_no_free and not (getattr(self, "_global_stall_enabled", False) and self._global_pause_expired):
             return None
         now = datetime.now(ZoneInfo(settings.TZ))
         expiries: List[datetime] = []
@@ -1078,7 +1116,10 @@ class BrushFlow(_PluginBase):
             return schemas.Response(success=False, message="任务已有操作正在执行")
         target = self.brush if operation == "brush" else self.check
         try:
-            ThreadHelper().submit(target, task_id)
+            if operation=="check":
+                ThreadHelper().submit(target, task_id, preview=True)
+            else:
+                ThreadHelper().submit(target, task_id)
         except Exception as err:
             self._set_runtime(task_id, state="idle", operation=None, last_error=str(err))
             logger.error(f"提交刷流任务 [{task.name}] 失败：{str(err)}")
@@ -1157,6 +1198,15 @@ class BrushFlow(_PluginBase):
         return {
             "enabled": self.get_state(),
             "show_sidebar_nav": self._show_sidebar_nav,
+            "stall_alerts": dict(self._watch.alerts) if getattr(self,"_watch",None) else {},
+            "slot_snapshot": dict(self._watch.slots) if getattr(self, "_watch", None) else {},
+            "capacity_preview": getattr(self, "_manual_capacity", None) or self.get_data("guard_last_run") or {},
+            "stall_reclaim": {
+                "enabled": getattr(self, "_global_stall_reclaim", False),
+                "pending": bool(self.get_data("stall_pending")),
+                "observing": len(getattr(getattr(self, "_watch", None), "review", {})),
+                "last": self.get_data("stall_last") or {},
+            },
             "guarded_delete_enabled": self._guarded_delete_enabled(),
             **{field: getattr(self, f"_{field}", None) for field in GLOBAL_LIMIT_FIELDS},
             **{field: getattr(self, f"_{field}", None) for field in GLOBAL_DYNAMIC_DELETE_FIELDS},
@@ -1403,7 +1453,7 @@ class BrushFlow(_PluginBase):
             seeding_size,
             global_torrents_size=global_seeding_size,
         )
-        if not passed:
+        if not passed and not self._may_request_space(task, seeding_size, global_seeding_size, 0):
             report["result"] = "precondition_blocked"
             report["reason_counts"][reason] = 1
             return
@@ -1480,7 +1530,11 @@ class BrushFlow(_PluginBase):
         report["candidate_count"] = len(torrents)
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+        attempted_cleanup = False
         for torrent in torrents:
+            if not getattr(self, "_enabled", True) or not task.enabled or self._get_task_config(task.id) is not task:
+                report["result"] = "task_disabled"
+                break
             passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
             if not passed:
                 report["reason_counts"][reason] += 1
@@ -1491,7 +1545,9 @@ class BrushFlow(_PluginBase):
                 torrent.size,
                 global_torrents_size=global_seeding_size,
             )
-            if not passed:
+            needs_space = not passed
+            if needs_space and (attempted_cleanup or not self._may_request_space(
+                    task, seeding_size, global_seeding_size, torrent.size)):
                 report["reason_counts"][reason] += 1
                 continue
             passed, reason = self.__evaluate_conditions_for_brush(torrent, all_torrent_tasks)
@@ -1502,7 +1558,33 @@ class BrushFlow(_PluginBase):
                 report["reason_counts"]["下载器已有同站点种子 ID"] += 1
                 continue
             try:
-                hash_string = self.__download(torrent)
+                if needs_space:
+                    if not self._admission_free(task, torrent):
+                        report["reason_counts"]["免费期未确认，未按需回收"] += 1
+                        continue
+                    attempted_cleanup = True
+                    # 先保存本轮新增。回收会修改各站点的记录，之后必须重读，避免覆盖退种结果。
+                    self._save_current_task_data("torrents", torrent_tasks)
+                    try:
+                        prepared = self._make_room(task, torrent, global_seeding_size, report)
+                    finally:
+                        latest = dict(self._current_task_data("torrents", {}))
+                        torrent_tasks.clear()
+                        torrent_tasks.update(latest)
+                        all_torrent_tasks = self._load_all_torrent_tasks()
+                        seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+                        global_seeding_size = self._calculate_global_seeding_size(task.id, torrent_tasks)
+                    if not prepared:
+                        if report.get("deleted_count") or report.get("admission", {}).get("status") in (
+                                "files_held", "changed", "verification_failed"):
+                            break
+                        continue
+                    if not self.__evaluate_size_condition_for_brush(seeding_size, torrent.size, global_seeding_size)[0]:
+                        report["reason_counts"]["回收后配额仍不足"] += 1
+                        continue
+                    hash_string = self.__download(torrent, prepared=prepared)
+                else:
+                    hash_string = self.__download(torrent)
             except DuplicateTorrent as err:
                 report["reason_counts"][str(err)] += 1
                 continue
@@ -1513,6 +1595,8 @@ class BrushFlow(_PluginBase):
             if not hash_string:
                 report["reason_counts"]["下载器添加失败"] += 1
                 continue
+            if getattr(self, "_watch", None):
+                self._watch.reserve(task.downloader, hash_string, task.brush_tag, time.time())
             torrent_task = self._torrent_to_task_record(torrent, site, task)
             torrent_tasks[hash_string] = torrent_task
             all_torrent_tasks[hash_string] = torrent_task
@@ -1598,6 +1682,97 @@ class BrushFlow(_PluginBase):
         """返回带本地时区且精确到秒的时间文本"""
         return datetime.now().astimezone().isoformat(timespec="seconds")
 
+    def _may_request_space(self, task, site_bytes, reserved, size):
+        if (not getattr(self, "_global_on_demand_cleanup", False)
+                or self._global_cleanup_mode != "reclaim" or not self._global_dynamic_delete_enabled()
+                or not task.proxy_delete or not self._global_disksize or not self._global_cleanup_roots
+                or type(size) not in (int, float) or not math.isfinite(size) or size < 0):
+            return False
+        limit = self._global_disksize * 1024 ** 3
+        return (size <= limit < reserved + size
+                and (not task.disksize or site_bytes + size <= task.disksize * 1024 ** 3))
+
+    def _admission_free(self, task, torrent):
+        expiry = self._promotion_expiry_at(torrent.freedate, task.timezone_offset)
+        return bool(torrent.enclosure and detail_keys(torrent.page_url)
+                    and type(torrent.downloadvolumefactor) in (float, int) and torrent.downloadvolumefactor == 0
+                    and expiry and expiry.timestamp() > time.time() + 60)
+
+    def _make_room(self, task, torrent, reserved, report):
+        """仅为一条新候选尝试一次按需回收，原有下载和重试调度照常运行。"""
+        from .admission import SpaceRequest, try_admission
+        from .guarded_cleanup import execute
+        prepared = None
+        limit = int(self._global_disksize * 1024 ** 3)
+        started = time.monotonic()
+        checked = set()
+        blocked = None
+
+        def available():
+            return min(shutil.disk_usage(root).free for root in self._global_cleanup_roots)
+
+        def validate():
+            nonlocal prepared, blocked
+            if (not self.get_state() or self._get_task_config(task.id) is not task or not task.enabled
+                    or not self._global_on_demand_cleanup or not self._is_current_time_in_range(task)
+                    or not self._admission_free(task, torrent) or time.monotonic() - started > 90
+                    or not self.__evaluate_pre_conditions_for_brush(instant=True)[0]):
+                return False
+            service = self.service_info
+            if not service or service.type != "qbittorrent":
+                return False
+            if prepared is None:
+                prepared = self.__prepare_download(torrent)
+                if not prepared:
+                    return False
+                try:
+                    _, exact_size = content_hashes(prepared[0], with_size=True)
+                except IdentityUnavailable:
+                    return False
+                torrent.size = request.size = exact_size
+            site_size = self.__calculate_seeding_torrents_size(self._current_task_data("torrents", {}))
+            if (request.size > limit or (task.disksize and site_size + request.size > task.disksize * 1024 ** 3)
+                    or not self.__evaluate_conditions_for_brush(torrent, self._load_all_torrent_tasks())[0]):
+                return False
+            hashes, _ = inventory(service)
+            if hashes & prepared[2]:
+                return False
+            if not checked or hashes - checked:
+                hashes, details = inventory(service, include_details=True)
+                if hashes & prepared[2] or details & detail_keys(torrent.page_url):
+                    return False
+                checked.update(hashes)
+            # 每组退种前也要核对，避免为其他下载器已有的种子腾空间。
+            try:
+                check_other_downloaders(task, prepared[2], DownloaderHelper())
+            except (DuplicateTorrent, IdentityUnavailable) as err:
+                # 让清理器先完成已执行组的记账，再把具体原因交回刷流调度。
+                blocked = err
+                return False
+            return self._admission_free(task, torrent) and time.monotonic() - started <= 90
+
+        with try_admission(self, task) as acquired:
+            if not acquired or not torrent.size or reserved != self._calculate_global_seeding_size():
+                report["reason_counts"]["其他任务处理中，暂缓按需回收"] += 1
+                return None
+            request = SpaceRequest(reserved, torrent.size, limit, validate, available)
+            count = execute(self, request=request)
+            report["deleted_count"] += count
+            report["admission"] = dict(status=request.status, needed=request.shortfall,
+                                       reclaimed=request.reclaimed)
+            if blocked:
+                raise blocked
+            if request.status != 'target_reached' or request.reclaimed < request.shortfall:
+                report["reason_counts"]["按需回收未满足缺口或等待复核"] += 1
+                return None
+            if (not validate() or self._calculate_global_seeding_size() + torrent.size > limit
+                    or available() < torrent.size):
+                if blocked:
+                    raise blocked
+                report["reason_counts"]["回收后候选、空间或下载位变化"] += 1
+                return None
+            return prepared
+
     def __evaluate_size_condition_for_brush(
         self,
         torrents_size: float,
@@ -1632,7 +1807,7 @@ class BrushFlow(_PluginBase):
 
     def __evaluate_pre_conditions_for_brush(
         self,
-        include_network_conditions: bool = True,
+        include_network_conditions: bool = True, *, instant: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """校验单任务与全局下载并发及上传下载带宽。"""
         task = self._get_task_config()
@@ -1640,16 +1815,23 @@ class BrushFlow(_PluginBase):
             return False, "任务配置不存在"
         global_maxdlcount = getattr(self, "_global_maxdlcount", None)
         if global_maxdlcount and self.__get_global_downloading_count() >= int(global_maxdlcount):
-            return False, f"全局同时下载任务数达到上限 {global_maxdlcount}"
+            sample = getattr(getattr(self, "_watch", None), "slots", {})
+            if sample.get("unavailable"):
+                return False, "下载器状态不可用，暂缓添加"
+            reason = f"全局同时下载任务数达到上限 {global_maxdlcount}"
+            if sample.get("stalled"):
+                reason += f"（其中 {sample['stalled']} 个等待下载数据）"
+            return False, reason
         if task.maxdlcount and self.__get_downloading_count() >= int(task.maxdlcount):
             return False, f"同时下载任务数达到上限 {task.maxdlcount}"
-        if not include_network_conditions:
-            return True, None
-        avg_upload_speed, avg_download_speed = self.__get_average_bandwidth()
-        if avg_upload_speed is None or avg_download_speed is None:
-            return True, None
         global_maxupspeed = getattr(self, "_global_maxupspeed", None)
         global_maxdlspeed = getattr(self, "_global_maxdlspeed", None)
+        if not include_network_conditions or not any((global_maxupspeed, global_maxdlspeed, task.maxupspeed, task.maxdlspeed)):
+            return True, None
+        avg_upload_speed, avg_download_speed = (self.__get_average_bandwidth(sample_count=1)
+                                                if instant else self.__get_average_bandwidth())
+        if avg_upload_speed is None or avg_download_speed is None:
+            return False, "下载器带宽尚未核实"
         if global_maxupspeed and avg_upload_speed >= float(global_maxupspeed) * 1024:
             return False, f"全局总上传带宽达到上限 {global_maxupspeed} KB/s"
         if global_maxdlspeed and avg_download_speed >= float(global_maxdlspeed) * 1024:
@@ -1726,7 +1908,7 @@ class BrushFlow(_PluginBase):
                 return False, "发布时间不在范围内"
         return True, None
 
-    def check(self, task_id: Optional[str] = None, wait_for_lock: bool = False) -> None:
+    def check(self, task_id: Optional[str] = None, wait_for_lock: bool = False, preview: bool = False) -> None:
         """执行状态同步、删种和归档，到期检查可等待同任务的当前操作"""
         task = self._get_task_config(task_id)
         if not task or not self.get_state() or not task.enabled:
@@ -1736,9 +1918,10 @@ class BrushFlow(_PluginBase):
             logger.info(f"刷流任务 [{task.name}] 已有操作执行中，本轮检查跳过")
             return
         report = self._new_run_report("check")
+        report["preview"] = preview
         self._set_runtime(task.id, state="running", operation="check", last_error=None)
         try:
-            with self._task_scope(task.id):
+            with self._brush_lock, self._task_scope(task.id):
                 self._run_check(task, report)
             report["success"] = report.get("result") not in {"downloader_unavailable", "downloader_error"}
         except Exception as err:
@@ -1747,9 +1930,9 @@ class BrushFlow(_PluginBase):
             logger.error(f"刷流任务 [{task.name}] 检查失败：{str(err)}")
         finally:
             task_lock.release()
-        if self._global_dynamic_delete_enabled():
+        if report.get("success") and self._global_dynamic_delete_enabled():
             try:
-                global_deleted_count = self._run_global_dynamic_delete()
+                global_deleted_count = self._run_global_dynamic_delete(preview=preview)
                 report["global_deleted_count"] = global_deleted_count
                 report["deleted_count"] = report.get("deleted_count", 0) + global_deleted_count
             except Exception as err:
@@ -1760,6 +1943,135 @@ class BrushFlow(_PluginBase):
         self._append_run(task.id, report)
         self._set_runtime(task.id, state="idle", operation=None)
 
+    def source_pages(self, downloader, hashes):
+        """为缺失下载事件的助手提供原始详情链接。只返回在管且唯一的本次下载。"""
+        if not self._enabled:
+            return {}
+        pages = {}
+        for task in self._task_configs.values():
+            if not task.enabled or task.downloader != downloader:
+                continue
+            records = self._get_task_data(task.id, "torrents") or {}
+            for h in set(hashes) & records.keys():
+                rec = records[h]
+                if rec.get("deleted") is not False:
+                    continue
+                added, created = rec.get("flow_added_at"), rec.get("time")
+                if (h in pages or rec.get("site") != task.site_id or rec.get("task_id") != task.id
+                        or type(added) is not int or added <= 0 or not isinstance(created, (int, float))
+                        or not abs(created - added) <= 180):
+                    pages[h] = None
+                    continue
+                pages[h] = dict(added=added, site=task.site_id, label=task.brush_tag, url=rec.get("page_url"))
+        return {h: page for h, page in pages.items() if page}
+
+    def _check_stalls(self, task, rows, records, report):
+        from types import SimpleNamespace
+        from app.sdk.plugin import PluginManager
+        from .stall import number, tags
+        cfg = SimpleNamespace(**{k: getattr(self, "_" + k) for k in STALL_DEFAULTS})
+        watch = self._watch
+        if report.get("preview"):
+            cfg.global_stall_pause = cfg.global_stall_resume = False
+            # 预览不得重置连续停滞计时、覆盖提醒或认领暂停任务。
+            watch = copy.deepcopy(watch)
+            records = copy.deepcopy(records)
+        now = time.time()
+        catalogue = None
+        searches = {}
+        owners = Counter()
+        for other in self._task_configs.values():
+            if other.downloader == task.downloader:
+                rows_for_task = records if other.id == task.id else (self._get_task_data(other.id, "torrents") or {})
+                owners.update(h for h,rec in rows_for_task.items() if not rec.get("deleted"))
+
+        def active():
+            return (self._enabled and task.enabled and self._get_task_config(task.id) is task and self._global_stall_enabled
+                    and cfg.global_stall_pause==self._global_stall_pause and cfg.global_stall_resume==self._global_stall_resume)
+
+        def can_start():
+            return (active() and self._is_current_time_in_range(task)
+                    and self.__evaluate_pre_conditions_for_brush()[0]
+                    and self.__evaluate_size_condition_for_brush(
+                        self.__calculate_seeding_torrents_size(records),
+                        global_torrents_size=self._calculate_global_seeding_size(task.id, records))[0]
+                    and self._evaluate_site_ratio_control(task, site=SiteOper().get(task.site_id))[0])
+
+        def still_free(record):
+            nonlocal catalogue
+            if not record.get("page_url"):
+                return False
+            if catalogue is None:
+                site = SiteOper().get(task.site_id)
+                catalogue = TorrentsChain().browse(domain=site.domain) or []
+            matches = [t for t in catalogue if t.page_url == record["page_url"]]
+            # 两小时后种子可能已翻页。标题只用来缩小查询范围，不凭标题认领下载。
+            title = record.get("title")
+            if not matches and isinstance(title, str) and title.strip():
+                if title not in searches:
+                    site = SiteOper().get(task.site_id)
+                    searches[title] = TorrentsChain().browse(domain=site.domain, keyword=title) or []
+                matches = [t for t in searches[title] if t.page_url == record["page_url"]]
+            if len(matches) != 1:
+                return False
+            latest = matches[0]
+            deadline = self._promotion_expiry_at(latest.freedate, task.timezone_offset)
+            prior = self._promotion_expiry_at(record.get("freedate"), task.timezone_offset)
+            return bool(number(latest.downloadvolumefactor) and latest.downloadvolumefactor == 0
+                        and (task.freeleech != "2xfree" or latest.uploadvolumefactor == 2)
+                        and deadline and prior and min(deadline.timestamp(), prior.timestamp()) > time.time() + 30)
+
+        def allowed(t):
+            if not active() or owners[t["hash"]] != 1:
+                return False
+            verdict = PluginManager().run_plugin_method("HitAndRun", "assessment", task.downloader,
+                                                         t["hash"], t["added_on"], [task.site_id])
+            if isinstance(verdict, dict):
+                return verdict.get("can_pause") is True
+            rec = records[t["hash"]]
+            from .hr_labels import protection_tags
+            return (verdict is None and not self._global_hr_guard_enabled and not task.site_hr_active
+                    and rec.get("hr_verified") is True and rec.get("hit_and_run") is False
+                    and not tags(t) & (protection_tags() | {"H&R","H&R待核验"}))
+
+        alerts = {}
+        for row in rows:
+            if not report.get("preview") and not active():
+                break
+            key = row["hash"]
+            record = records[key]
+            if (not report.get("preview") and number(row.get("added_on")) and number(record.get("time"))
+                    and record.get("page_url") and abs(row["added_on"]-record["time"])<=180):
+                record.setdefault("flow_added_at",row["added_on"])
+            expiry = self._promotion_expiry_at(record.get("freedate"), task.timezone_offset)
+            try:
+                # 暂停和打标成功的当轮仍持有旧的下载中快照，只在下一轮开始复核。
+                exhausted = (record.get("flow_hold") or {}).get("exhausted") is True
+                message = watch.evaluate(row, record, task, cfg, now,
+                                               expiry.timestamp() if expiry else None,
+                                               self.downloader, allowed, can_start, still_free)
+                if exhausted and cfg.global_stall_reclaim and not report.get("preview"):
+                    from .stall_reclaim import check
+                    outcome = check(self, task, row, record, owners[key], active)
+                    if outcome:
+                        message = outcome
+                        if record.get("deleted"):
+                            report["deleted_count"] = report.get("deleted_count", 0) + 1
+            except Exception as err:
+                watch.review.pop((task.id, key), None)
+                message = "状态待核验 " + type(err).__name__
+            if message:
+                alerts[key] = message
+        previous = watch.alerts.get(task.id, {})
+        watch.alerts[task.id] = alerts
+        changed = [h[:10] + " " + m for h, m in alerts.items() if previous.get(h) != m]
+        if changed and cfg.global_stall_notify and not report.get("preview"):
+            try:
+                self.post_message(title="刷流检查 · " + task.name, text="\n".join(changed[:12]))
+            except Exception as err:
+                logger.warning(f"刷流检查提醒失败（{type(err).__name__}）")
+        report["stall_alerts"] = alerts
+
     def _run_check(self, task: BrushTaskConfig, report: dict) -> None:
         """在已绑定任务上下文中执行刷流种子检查"""
         if not self._validate_task_reference(task) or not self.downloader:
@@ -1769,11 +2081,20 @@ class BrushFlow(_PluginBase):
         unmanaged_tasks: Dict[str, dict] = self._current_task_data("unmanaged", {})
         downloader = self.downloader
         seeding_torrents, error = downloader.get_torrents()
-        if error:
+        if error or seeding_torrents is None:
+            self._watch.forget_missing(task.id, set())
             report["result"] = "downloader_error"
             raise RuntimeError("连接下载器出错")
         seeding_torrents_dict = {self.__get_hash(torrent): torrent for torrent in seeding_torrents}
+        if report.get("preview"):
+            records = torrent_tasks
+            current = [r for h, r in seeding_torrents_dict.items() if h in records]
+            if self._global_stall_enabled and DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
+                self._check_stalls(task, current, records, report)
+            report.update(result="preview",active_count=len(current),deleted_count=0)
+            return
         self.__update_seeding_tasks_based_on_tags(torrent_tasks, unmanaged_tasks, seeding_torrents_dict)
+        self._watch.forget_missing(task.id, set(torrent_tasks) & set(seeding_torrents_dict))
         check_hashes = list(torrent_tasks.keys())
         if not check_hashes:
             self._cleanup_unused_task_tag(task, torrents=seeding_torrents)
@@ -1783,36 +2104,35 @@ class BrushFlow(_PluginBase):
         check_torrents = [seeding_torrents_dict[item] for item in check_hashes if item in seeding_torrents_dict]
         self.__update_torrent_tasks_state(check_torrents, torrent_tasks)
         self.__update_undeleted_torrents_missing_in_downloader(torrent_tasks, check_hashes, seeding_torrents)
+        if (getattr(self, "_global_stall_enabled", False) and self._enabled and task.enabled
+                and DownloaderHelper().is_downloader("qbittorrent", service=self.service_info)):
+            self._check_stalls(task, check_torrents, torrent_tasks, report)
         filtered_torrents = self.__filter_torrents_by_tag(check_torrents, task.delete_except_tags)
         if self._global_dynamic_delete_enabled() or self._guarded_delete_enabled():
             # 保种策略启用后，普通删种不得绕过全局执行器的共享文件检查。
             need_delete_hashes = []
-        elif task.proxy_delete and task.delete_size_range:
-            need_delete_hashes = self.__delete_torrent_for_proxy(filtered_torrents, torrent_tasks)
         else:
-            need_delete_hashes = self.__delete_torrent_for_evaluate_conditions(filtered_torrents, torrent_tasks)
-        need_delete_hashes = list(dict.fromkeys(need_delete_hashes or []))
-        deleted_from_downloader = False
-        if need_delete_hashes:
+            # 旧版各站点仅提供预览。和实际退出使用相同的最低保留期。
+            from .guarded_cleanup import retention_reason
+            now = time.time()
             if DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
-                self.__qb_torrents_reannounce(need_delete_hashes)
-            if downloader.delete_torrents(ids=need_delete_hashes, delete_file=True):
-                deleted_from_downloader = True
-                for torrent_hash in need_delete_hashes:
-                    if torrent_hash in torrent_tasks:
-                        torrent_tasks[torrent_hash]["deleted"] = True
-                        torrent_tasks[torrent_hash]["deleted_time"] = time.time()
+                filtered_torrents = [t for t in filtered_torrents
+                                     if not retention_reason(t, getattr(self, "_global_min_retention_hours", 48), now)]
+            if task.proxy_delete and task.delete_size_range:
+                need_delete_hashes = self.__delete_torrent_for_proxy(filtered_torrents, torrent_tasks)
+            else:
+                need_delete_hashes = self.__delete_torrent_for_evaluate_conditions(filtered_torrents, torrent_tasks)
+        need_delete_hashes = list(dict.fromkeys(need_delete_hashes or []))
+        if need_delete_hashes:
+            report["preview_hashes"] = need_delete_hashes
         self.__auto_archive_tasks(torrent_tasks)
-        self._cleanup_unused_task_tag(
-            task,
-            torrents=None if deleted_from_downloader else seeding_torrents,
-        )
+        self._cleanup_unused_task_tag(task,torrents=seeding_torrents)
         self._save_current_task_data("torrents", torrent_tasks)
         self._recalculate_statistics(task.id)
         report.update(
             {
                 "result": "completed",
-                "deleted_count": len(need_delete_hashes),
+                "deleted_count": report.get("deleted_count", 0),
                 "active_count": sum(1 for item in torrent_tasks.values() if not item.get("deleted")),
             }
         )
@@ -1871,9 +2191,12 @@ class BrushFlow(_PluginBase):
                     reset_tasks.append(torrent_tasks[torrent_hash])
             elif existing:
                 unmanaged_tasks[torrent_hash] = torrent_tasks.pop(torrent_hash)
+                if unmanaged_tasks[torrent_hash].get("flow_hold"):
+                    unmanaged_tasks[torrent_hash]["flow_hold"]["reason"] = "人工接管"
                 removed_tasks.append(unmanaged_tasks[torrent_hash])
-        self._save_current_task_data("torrents", torrent_tasks)
-        self._save_current_task_data("unmanaged", unmanaged_tasks)
+        if added_tasks or removed_tasks or reset_tasks:
+            self._save_current_task_data("torrents", torrent_tasks)
+            self._save_current_task_data("unmanaged", unmanaged_tasks)
         if added_tasks:
             self.__log_and_send_torrent_task_update_message(
                 "【刷流任务种子加入】", "纳入刷流管理", "刷流任务标签匹配", added_tasks
@@ -1954,7 +2277,7 @@ class BrushFlow(_PluginBase):
         torrent_tasks: Dict[str, dict],
         dynamic: bool = False,
     ) -> List[str]:
-        """找出满足用户删除条件的种子并发送对应通知"""
+        """只读预览历史单站规则，实际回收统一交由 guarded_cleanup。"""
         delete_hashes: List[str] = []
         for torrent in torrents:
             torrent_hash = self.__get_hash(torrent)
@@ -1966,10 +2289,6 @@ class BrushFlow(_PluginBase):
             if not should_delete:
                 continue
             delete_hashes.append(torrent_hash)
-            if dynamic:
-                reason = f"触发动态删除阈值，{reason}"
-            self.__send_delete_message(torrent_task, reason)
-            logger.info(f"刷流任务删除种子：{torrent_task.get('title')}，原因：{reason}")
         return delete_hashes
 
     def __delete_torrent_for_evaluate_proxy_pre_conditions(
@@ -1997,7 +2316,6 @@ class BrushFlow(_PluginBase):
             if timed_out and not reason:
                 reason = f"下载耗时达到 {task.download_time} 小时"
             delete_hashes.append(torrent_hash)
-            self.__send_delete_message(torrent_task, reason)
         return delete_hashes
 
     @staticmethod
@@ -2277,7 +2595,7 @@ class BrushFlow(_PluginBase):
             ),
         )
 
-    def _run_global_dynamic_delete(self) -> int:
+    def _run_global_dynamic_delete(self, preview=False) -> int:
         """串行执行跨任务、跨下载器的全局动态删种并返回成功删除数"""
         if not self._global_dynamic_delete_enabled():
             return 0
@@ -2291,114 +2609,10 @@ class BrushFlow(_PluginBase):
 
         try:
             with self._all_task_locks_scope():
-                if self._guarded_delete_enabled():
-                    from .guarded_cleanup import execute
-                    return execute(self)
-                candidates, total_size, task_records, services = self._collect_global_dynamic_delete_candidates()
-                limits = [
-                    float(value) * 1024 ** 3
-                    for value in str(self._global_delete_size_range).split("-")
-                ]
-                min_size = limits[0]
-                max_size = limits[1] if len(limits) > 1 else limits[0]
-                delete_plan, _, threshold_triggered = self._select_global_dynamic_deletions(
-                    candidates,
-                    total_size,
-                    min_size,
-                    max_size,
-                )
-                if not delete_plan:
-                    if threshold_triggered:
-                        logger.info(
-                            f"全局做种体积 {self.__bytes_to_gb(total_size):.1f} GB 已达到动态删种上限，"
-                            "但没有符合任务策略的可删除种子"
-                        )
-                    else:
-                        logger.info(
-                            f"全局做种体积 {self.__bytes_to_gb(total_size):.1f} GB，"
-                            f"未达到动态删种上限 {self.__bytes_to_gb(max_size):.1f} GB"
-                        )
+                if not self.get_state() or not self._global_dynamic_delete_enabled():
                     return 0
-
-                plan_by_downloader: Dict[str, List[dict]] = {}
-                for entry in delete_plan:
-                    plan_by_downloader.setdefault(entry["downloader_name"], []).append(entry)
-
-                deleted_entries: List[dict] = []
-                downloader_helper = DownloaderHelper()
-                for downloader_name, entries in plan_by_downloader.items():
-                    service = services.get(downloader_name)
-                    if not service or not service.instance:
-                        continue
-                    torrent_hashes = list(dict.fromkeys(entry["torrent_hash"] for entry in entries))
-                    if downloader_helper.is_downloader("qbittorrent", service=service):
-                        try:
-                            if getattr(service.instance, "qbc", None):
-                                service.instance.qbc.torrents_reannounce(torrent_hashes=torrent_hashes)
-                        except Exception as err:
-                            logger.warning(f"全局动态删种重新汇报下载器 [{downloader_name}] 失败：{str(err)}")
-                    try:
-                        if service.instance.delete_torrents(ids=torrent_hashes, delete_file=True):
-                            deleted_entries.extend(entries)
-                    except Exception as err:
-                        logger.error(
-                            f"全局动态删种调用下载器 [{downloader_name}] 删除失败：{str(err)}"
-                        )
-
-                deleted_at = time.time()
-                affected_task_ids: Set[str] = set()
-                recorded_entries: List[dict] = []
-                notification_entries: List[Tuple[BrushTaskConfig, dict, str]] = []
-                for entry in deleted_entries:
-                    torrent_hash = entry["torrent_hash"]
-                    entry_recorded = False
-                    for task, _ in entry.get(
-                        "associated_records",
-                        [(entry["task"], entry.get("torrent_task"))],
-                    ):
-                        torrent_task = task_records.get(task.id, {}).get(torrent_hash)
-                        if not torrent_task:
-                            continue
-                        delete_reason = entry.get("task_delete_reasons", {}).get(
-                            task.id,
-                            entry["delete_reason"],
-                        )
-                        torrent_task.update({"deleted": True, "deleted_time": deleted_at})
-                        affected_task_ids.add(task.id)
-                        notification_entries.append((task, torrent_task, delete_reason))
-                        entry_recorded = True
-                    if entry_recorded:
-                        recorded_entries.append(entry)
-
-                for affected_task_id in affected_task_ids:
-                    self._save_task_data(
-                        affected_task_id,
-                        "torrents",
-                        task_records[affected_task_id],
-                    )
-                    self._recalculate_statistics(affected_task_id)
-
-                for task, torrent_task, delete_reason in notification_entries:
-                    try:
-                        with self._task_scope(task.id):
-                            self.__send_delete_message(torrent_task, delete_reason)
-                    except Exception as err:
-                        logger.warning(f"全局动态删种发送任务 [{task.name}] 通知失败：{str(err)}")
-                    logger.info(
-                        f"全局动态删种删除任务 [{task.name}] 种子："
-                        f"{torrent_task.get('title')}，原因：{delete_reason}"
-                    )
-
-                remaining_size = max(
-                    total_size - sum(float(entry.get("size") or 0) for entry in deleted_entries),
-                    0,
-                )
-                if threshold_triggered and len(limits) > 1 and recorded_entries:
-                    try:
-                        self._send_global_dynamic_delete_summary(recorded_entries, remaining_size)
-                    except Exception as err:
-                        logger.warning(f"全局动态删种发送汇总通知失败：{str(err)}")
-                return len(recorded_entries)
+                from .guarded_cleanup import execute
+                return execute(self, dry_run=preview)
         finally:
             global_lock.release()
 
@@ -2458,13 +2672,6 @@ class BrushFlow(_PluginBase):
                     break
                 delete_hashes.append(torrent_hash)
                 total_size -= torrent_info.get("total_size", 0)
-                torrent_task = torrent_tasks.get(torrent_hash, {})
-                self.__send_delete_message(torrent_task, "触发动态删除阈值，系统按做种时间清理")
-        if len(limits) > 1 and delete_hashes:
-            self.__send_message(
-                "【刷流任务动态删除】",
-                f"任务：{task.name}\n删除：{len(delete_hashes)} 个种子\n当前做种：{self.__bytes_to_gb(total_size):.1f} GB",
-            )
         return delete_hashes
 
     def __update_undeleted_torrents_missing_in_downloader(
@@ -2483,6 +2690,8 @@ class BrushFlow(_PluginBase):
         for torrent_hash in missing_hashes:
             torrent_task = torrent_tasks[torrent_hash]
             torrent_task.update({"deleted": True, "deleted_time": time.time()})
+            if torrent_task.get("flow_hold"):
+                torrent_task["flow_hold"]["reason"] = "人工接管"
             deleted_tasks.append(torrent_task)
         if deleted_tasks:
             self.__log_and_send_torrent_task_update_message(
@@ -2616,14 +2825,12 @@ class BrushFlow(_PluginBase):
             failures = dict(sorted(failures.items(), key=lambda item: item[1], reverse=True)[:256])
         self._save_current_task_data("download_failures", failures)
 
-    def __download(self, torrent: TorrentInfo) -> Optional[str]:
-        """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
+    def __prepare_download(self, torrent: TorrentInfo):
+        """只获取并核验元数据，按需回收前先确认能获取有效种子。"""
         task = self._get_task_config()
         if not task or not torrent.enclosure:
             logger.error(f"获取种子下载链接失败：{torrent.title}")
             return None
-        up_speed = int(task.up_speed) if task.up_speed else None
-        down_speed = int(task.dl_speed) if task.dl_speed else None
         torrent_content: Union[str, bytes] = torrent.enclosure
         proxies = settings.PROXY if torrent.site_proxy else None
         cookies = torrent.site_cookie
@@ -2675,56 +2882,96 @@ class BrushFlow(_PluginBase):
                 self.__record_download_failure(failure_key, failures)
             logger.warning(f"刷流任务 [{task.name}] 返回内容不是有效的种子或磁力链接：{torrent.title}")
             return None
-        if task.dedupe_hash:
-            current_hashes, _ = inventory(service)
+        return torrent_content, cookies, candidate_hashes
+
+    def __download(self, torrent: TorrentInfo, *, prepared=None) -> Optional[str]:
+        """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
+        content = prepared or self.__prepare_download(torrent)
+        if not content:
+            return None
+        with adding(content[2]):
+            return self.__submit_download(content, mandatory_check=prepared is not None)
+
+    def __submit_download(self, content, *, mandatory_check: bool) -> Optional[str]:
+        """种子内容可用后再锁定同一 Hash，在锁内复核各下载器并提交。"""
+        torrent_content, cookies, candidate_hashes = content
+        task = self._get_task_config()
+        service = self.service_info
+        if not task or not service or not service.instance:
+            return None
+        downloader = service.instance
+        up_speed = int(task.up_speed) if task.up_speed else None
+        down_speed = int(task.dl_speed) if task.dl_speed else None
+        downloader_helper = DownloaderHelper()
+        if task.dedupe_hash or mandatory_check:
+            current_hashes, _ = inventory(service, candidates=candidate_hashes)
             if candidate_hashes & current_hashes:
                 raise DuplicateTorrent("下载器已有相同 Hash（含辅种任务）")
-        downloader_helper = DownloaderHelper()
+            check_other_downloaders(task, candidate_hashes, downloader_helper)
+        def confirmed(value):
+            key = value.strip().lower() if isinstance(value, str) else ""
+            if key not in candidate_hashes:
+                raise IdentityUnavailable("新增回执与提交的种子不匹配，暂停本轮新增")
+            return key
+
+        def hold_slot():
+            # 请求发出后即便接口超时，下载器仍可能新增任务。
+            if getattr(self, "_watch", None):
+                self._watch.reserve(task.downloader, min(candidate_hashes, key=lambda k: (len(k), k)),
+                                    task.brush_tag, time.time())
+
         if downloader_helper.is_downloader("qbittorrent", service=service):
             up_limit = up_speed * 1024 if up_speed else None
             down_limit = down_speed * 1024 if down_speed else None
             random_tag = StringUtils.generate_random_str(10)
-            if not downloader.add_torrent(
-                content=torrent_content,
-                download_dir=task.save_path,
-                cookie=cookies,
-                category=task.qb_category,
-                tag=["已整理", self.GLOBAL_BRUSH_TAG, task.brush_tag, random_tag],
-                upload_limit=up_limit,
-                download_limit=down_limit,
-            ):
-                return None
-            torrent_hash = downloader.get_torrent_id_by_tag(tags=random_tag)
-            if not torrent_hash:
-                logger.error(f"刷流任务 [{task.name}] 获取种子 Hash 失败")
-            return torrent_hash
+            try:
+                result = downloader.add_torrent(
+                    content=torrent_content,
+                    download_dir=task.save_path,
+                    cookie=cookies,
+                    category=task.qb_category,
+                    tag=["已整理", self.GLOBAL_BRUSH_TAG, task.brush_tag, random_tag],
+                    upload_limit=up_limit,
+                    download_limit=down_limit,
+                )
+                # 新宿主返回 (成功, ID 列表)，旧宿主只返回布尔值。
+                added, ids = result if isinstance(result, tuple) else (result, [])
+                if added is not True or not isinstance(ids, list) or len(ids) > 1:
+                    raise IdentityUnavailable("下载器未确认添加，暂停本轮新增")
+                if not ids:
+                    return confirmed(downloader.get_torrent_id_by_tag(tags=random_tag))
+                key = confirmed(ids[0])
+            except Exception as exc:
+                hold_slot()
+                if isinstance(exc, IdentityUnavailable):
+                    raise
+                raise IdentityUnavailable("下载器添加结果不明，暂停本轮新增") from None
+            # 直接取得 ID 时未走宿主按标签查找的清理逻辑。
+            try:
+                downloader.delete_torrents_tag(ids=key, tag=random_tag)
+            except Exception:
+                logger.warning("刷流新增已确认，临时标签未能移除")
+            return key
         if downloader_helper.is_downloader("transmission", service=service):
-            added_torrent = downloader.add_torrent(
-                content=torrent_content,
-                download_dir=task.save_path,
-                cookie=cookies,
-                labels=["已整理", self.GLOBAL_BRUSH_TAG, task.brush_tag],
-            )
-            if not added_torrent:
-                return None
+            try:
+                added_torrent = downloader.add_torrent(
+                    content=torrent_content,
+                    download_dir=task.save_path,
+                    cookie=cookies,
+                    labels=["已整理", self.GLOBAL_BRUSH_TAG, task.brush_tag],
+                )
+                key = confirmed(added_torrent.hashString)
+            except Exception:
+                hold_slot()
+                raise IdentityUnavailable("Transmission 添加结果不明，暂停本轮新增") from None
             if task.up_speed or task.dl_speed:
                 downloader.change_torrent(
-                    hash_string=added_torrent.hashString,
+                    hash_string=key,
                     upload_limit=up_speed,
                     download_limit=down_speed,
                 )
-            return added_torrent.hashString
+            return key
         return None
-
-    def __qb_torrents_reannounce(self, torrent_hashes: List[str]) -> None:
-        """删除 qBittorrent 种子前强制重新汇报 Tracker"""
-        downloader = self.downloader
-        if not downloader or not getattr(downloader, "qbc", None) or not torrent_hashes:
-            return
-        try:
-            downloader.qbc.torrents_reannounce(torrent_hashes=torrent_hashes)
-        except Exception as err:
-            logger.error(f"强制重新汇报 Tracker 失败：{str(err)}")
 
     def __get_hash(self, torrent: Any) -> str:
         """兼容获取 qBittorrent 与 Transmission 种子 Hash"""
@@ -2778,7 +3025,9 @@ class BrushFlow(_PluginBase):
             completion_on = torrent.get("completion_on") or 0
             last_activity = torrent.get("last_activity") or 0
             dltime = now_timestamp - added_on if added_on > 0 else 0
-            seeding_time = now_timestamp - completion_on if completion_on > 0 else 0
+            # 排队和暂停不算做种，展示与容量清理使用同一份下载器累计值。
+            duration = torrent.get("seeding_time")
+            seeding_time = duration if type(duration) is int and duration >= 0 else 0
             iatime = now_timestamp - last_activity if last_activity > 0 else 0
             ratio = torrent.get("ratio") or 0
             uploaded = torrent.get("uploaded") or 0
@@ -2850,11 +3099,13 @@ class BrushFlow(_PluginBase):
             return None, None
         return sum(upload_speeds) / len(upload_speeds), sum(download_speeds) / len(download_speeds)
 
-    def __get_downloader_info(self) -> schemas.DownloaderInfo:
+    def __get_downloader_info(self) -> Optional[schemas.DownloaderInfo]:
         """通过插件链汇总当前所有下载器的实时传输信息"""
         result = schemas.DownloaderInfo()
         transfer_infos = self.chain.run_module("downloader_info")
-        for transfer_info in transfer_infos or []:
+        if not transfer_infos:
+            return None
+        for transfer_info in transfer_infos:
             result.download_speed += transfer_info.download_speed
             result.upload_speed += transfer_info.upload_speed
             result.download_size += transfer_info.download_size
@@ -2866,34 +3117,61 @@ class BrushFlow(_PluginBase):
         task = self._get_task_config()
         downloader = self.downloader
         if not task or not downloader:
-            return 0
+            return 10**9
         try:
-            torrents = downloader.get_downloading_torrents(tags=task.brush_tag)
-            return len(torrents or [])
+            from .stall import slot_rows, tags
+            if getattr(self.service_info,"type",None)=="qbittorrent":
+                rows = slot_rows(self.service_info)
+                torrents = [r for r in rows if task.brush_tag in tags(r)] if rows is not None else None
+            else:
+                torrents = downloader.get_downloading_torrents(tags=task.brush_tag)
+            if torrents is None:
+                return 10**9
+            return len(torrents) + (self._watch.unseen(task.downloader, torrents, time.time(), task.brush_tag)
+                                    if getattr(self, "_watch", None) else 0)
         except Exception as err:
             logger.error(f"获取任务 [{task.name}] 下载数量失败：{str(err)}")
-            return 0
+            return 10**9
 
     def __get_global_downloading_count(self) -> int:
         """兼容旧站点标签与定制版全局标签，按下载器去重统计下载数量。"""
-        total_count = 0
+        total_count = stalled = reserved = 0
+        watch = getattr(self, "_watch", None)
+
+        def unavailable():
+            if watch:
+                watch.slots = dict(at=time.time(), unavailable=True)
+            return 10**9
+
         downloader_names = {task.downloader for task in self._task_configs.values() if task.downloader}
         downloader_helper = DownloaderHelper()
         for downloader_name in downloader_names:
             try:
                 service = downloader_helper.get_service(name=downloader_name)
                 if not service or not service.instance:
-                    continue
+                    return unavailable()
                 task_tags = {
                     task.brush_tag for task in self._task_configs.values() if task.downloader == downloader_name
                 } | {self.GLOBAL_BRUSH_TAG}
-                torrents = service.instance.get_downloading_torrents()
-                total_count += sum(
-                    1 for torrent in torrents or [] if task_tags.intersection(self.__get_label(torrent))
-                )
+                from .stall import slot_rows, tags
+                torrents = slot_rows(service)
+                if torrents is None:
+                    return unavailable()
+                managed = [row for row in torrents if task_tags.intersection(
+                    tags(row) if hasattr(row,"get") and "tags" in row else getattr(row,"labels",[]) or [])]
+                if watch:
+                    reserved += watch.unseen(downloader_name, managed, time.time())
+                    if getattr(service, "type", None) == "qbittorrent":
+                        stalled += sum(row.get("state") == "stalledDL" for row in managed)
+                total_count += len(managed)
             except Exception as err:
-                logger.error(f"获取下载器 [{downloader_name}] 全局刷流下载数量失败：{str(err)}")
-        return total_count
+                logger.error(f"获取下载器 [{downloader_name}] 全局刷流下载数量失败（{type(err).__name__}）")
+                return unavailable()
+        if watch:
+            # 沿用本次准入检查，工作台轮询不额外访问下载器。
+            watch.slots = dict(at=time.time(), used=total_count + reserved, reserved=reserved,
+                               stalled=stalled, limit=getattr(self, "_global_maxdlcount", None))
+        return total_count + reserved
 
     @staticmethod
     def __get_pubminutes(pubdate: str) -> float:

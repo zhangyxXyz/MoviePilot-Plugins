@@ -1,8 +1,9 @@
 <script setup>
+import PolicyRules from './PolicyRules.vue'
 import TagInput from './TagInput.vue'
 import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
-import { cloneTask, normalizeTask } from '../utils'
+import { cloneTask, normalizeTask, capacityModeLabel, globalDeleteSections } from '../utils'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -24,17 +25,20 @@ const dialogTitle = computed(() => (localTask.value.id ? '编辑刷流任务' : 
 const siteName = computed(() => props.sites.find(item => item.value === Number(localTask.value.site_id))?.title || '未选择')
 const scheduleText = computed(() => localTask.value.cron || `每 ${localTask.value.brush_interval || 10} 分钟`)
 
-const globalFields = [
-  ['global_disksize', '新增容量上限（GB）'],
-  ['global_delete_size_range', '清理容量下限–上限（GB）'],
-  ['global_min_seed_hours', '普通做种目标（小时）'],
-  ['global_inactive_hours', '普通未活动时间（小时）'],
-  ['global_seed_ratio', '普通分享率'],
-  ['global_seed_size', '普通上传量（GB）'],
-  ['global_download_time', '下载超时（小时）'],
-  ['global_seed_avgspeed', '普通平均上传速度（KB/s）'],
-]
-const globalValue = key => props.globalSettings[key] ?? '未设置'
+const cleanupMode = computed(() => {
+  if (props.globalDynamicDelete) return localTask.value.proxy_delete ? capacityModeLabel(props.globalSettings) : '不参与容量清理'
+  if (props.globalSettings.guarded_delete_enabled) return '暂停自动删除'
+  return localTask.value.proxy_delete ? '动态删种' : '按条件删除'
+})
+const effectiveRules = computed(() => globalDeleteSections(props.globalSettings, { ...normalizeTask(localTask.value), seed_time: null }))
+const strict = computed(() => props.globalDynamicDelete && props.globalSettings.global_cleanup_mode === 'reclaim')
+
+// 任务编辑期间可以进入全局设置，开启托管时同步沿用原有做种时长。
+watch(() => props.globalDynamicDelete, enabled => {
+  if (enabled && props.modelValue && localTask.value.min_seed_hours == null) {
+    localTask.value.min_seed_hours = localTask.value.seed_time
+  }
+})
 
 // 每次打开弹窗都从服务端任务快照重新创建本地草稿。
 watch(
@@ -253,14 +257,27 @@ async function saveTask() {
                 <header class="editor-section__head">
                   <div>
                     <div class="text-subtitle-1 font-weight-medium">下载器判重</div>
-                    <div class="text-body-2 text-medium-emphasis">任一命中即跳过，仅检查本下载器，包含辅种。</div>
+                    <div class="text-body-2 text-medium-emphasis">已存在的下载、暂停、做种和辅种任务都参与检查。</div>
                   </div>
                 </header>
                 <div class="editor-switches">
                   <VSwitch v-model="localTask.dedupe_hash" label="跳过已有相同 Hash" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.dedupe_site_id" label="跳过已有同站点种子 ID" color="primary" hide-details inset />
                 </div>
-                <div class="text-body-2 text-medium-emphasis mt-3">添加前核实 Hash，站点 ID 从备注详情链接提取，查询失败则暂缓新增，不按标题判重。</div>
+                <VSelect
+                  v-if="localTask.dedupe_hash || (globalSettings.global_on_demand_cleanup && localTask.proxy_delete)"
+                  v-model="localTask.dedupe_downloaders"
+                  :items="downloaders"
+                  class="mt-4"
+                  label="Hash 判重范围"
+                  multiple
+                  chips
+                  closable-chips
+                  clearable
+                  persistent-hint
+                  hint="留空只查任务下载器。选中其他下载器时也会检查任务下载器，查询失败时暂缓新增。"
+                />
+                <div class="text-body-2 text-medium-emphasis mt-3">站点 ID 仅检查任务下载器的备注详情链接。按需回收腾空间前始终检查 Hash。</div>
               </section>
 
               <section class="editor-section">
@@ -272,7 +289,7 @@ async function saveTask() {
                 </header>
                 <VRow>
                   <VCol cols="12" md="4">
-                    <VTextField v-model="localTask.size" label="种子大小（GB）" placeholder="10-80" />
+                    <VTextField v-model="localTask.size" label="种子大小（GiB）" placeholder="10-80" />
                   </VCol>
                   <VCol cols="12" md="4">
                     <VTextField v-model="localTask.seeder" label="做种人数" placeholder="1-10" />
@@ -303,16 +320,16 @@ async function saveTask() {
                 </header>
                 <VRow>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.disksize" type="number" min="0" label="保种体积（GB）" />
+                    <VTextField v-model.number="localTask.disksize" type="number" min="0" label="保种体积（GiB）" />
                   </VCol>
                   <VCol cols="12" md="6">
                     <VTextField v-model.number="localTask.maxdlcount" type="number" min="0" label="同时下载任务数" />
                   </VCol>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.maxupspeed" type="number" min="0" label="总上传带宽（KB/s）" />
+                    <VTextField v-model.number="localTask.maxupspeed" type="number" min="0" label="总上传带宽（KiB/s）" />
                   </VCol>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.maxdlspeed" type="number" min="0" label="总下载带宽（KB/s）" />
+                    <VTextField v-model.number="localTask.maxdlspeed" type="number" min="0" label="总下载带宽（KiB/s）" />
                   </VCol>
                 </VRow>
               </section>
@@ -325,10 +342,10 @@ async function saveTask() {
                 </header>
                 <VRow>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.up_speed" type="number" min="0" label="上传限速（KB/s）" />
+                    <VTextField v-model.number="localTask.up_speed" type="number" min="0" label="上传限速（KiB/s）" />
                   </VCol>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.dl_speed" type="number" min="0" label="下载限速（KB/s）" />
+                    <VTextField v-model.number="localTask.dl_speed" type="number" min="0" label="下载限速（KiB/s）" />
                   </VCol>
                 </VRow>
               </section>
@@ -339,7 +356,7 @@ async function saveTask() {
                 <header class="editor-section__head">
                   <div>
                     <div class="text-subtitle-1 font-weight-medium">
-                      {{ globalDynamicDelete ? '全局删种托管' : '删除模式' }}
+                      {{ globalDynamicDelete ? '全局容量清理' : '删除模式' }}
                     </div>
                     <div class="text-body-2 text-medium-emphasis">
                       {{ globalDynamicDelete ? '选择此任务是否参加全局容量清理' : '动态模式会在超过体积阈值后按现有算法托管删种' }}
@@ -350,44 +367,37 @@ async function saveTask() {
                   <VBtn :value="false">{{ globalDynamicDelete ? '不参与托管' : '按条件删除' }}</VBtn>
                   <VBtn :value="true">{{ globalDynamicDelete ? '参与全局托管' : '动态删种' }}</VBtn>
                 </VBtnToggle>
-                <div class="mt-4 policy-preview">
-                  <div class="policy-preview__header d-flex align-center justify-space-between flex-wrap ga-2">
-                    <div class="text-subtitle-1 font-weight-medium">全局删除配置（只读）</div>
-                    <VBtn variant="text" size="small" prepend-icon="mdi-cog-outline" @click="emit('open-global')">打开全局配置</VBtn>
+                <div class="policy-preview">
+                  <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                    <span class="font-weight-medium">当前任务 · {{ cleanupMode }}</span>
+                    <VBtn variant="text" size="small" color="primary" @click="emit('open-global', 'capacity')">容量清理设置</VBtn>
                   </div>
-                  <VRow class="policy-preview__fields">
-                    <VCol v-for="[key, label] in globalFields" :key="key" cols="12" sm="6" md="4">
-                      <VTextField :model-value="globalValue(key)" :label="label" disabled density="compact" hide-details />
-                    </VCol>
-                    <VCol cols="12" sm="6">
-                      <TagInput :model-value="globalSettings.global_delete_except_tags || ''" label="永久排除标签" disabled density="compact" hide-details />
-                    </VCol>
-                    <VCol cols="12" sm="6">
-                      <VTextField :model-value="globalSettings.global_del_no_free ? '开启' : '关闭'" label="促销过期清理（未完成下载）" disabled density="compact" hide-details />
-                    </VCol>
-                  </VRow>
-                  <div class="text-body-2 text-medium-emphasis mt-3">同类条件满足任一项即可（或），共享文件的每个任务须分别达标（且），H&R 保护标签未解除时保留。</div>
+                  <div v-if="globalDynamicDelete && localTask.proxy_delete" class="text-body-2 text-medium-emphasis mt-2">
+                    <PolicyRules :sections="effectiveRules" />
+                    <p class="mt-2">保护标签 · {{ localTask.delete_except_tags || globalSettings.global_delete_except_tags || '无额外标签' }}</p>
+                  </div>
                 </div>
                 <VRow v-if="localTask.proxy_delete && !globalDynamicDelete">
                   <VCol cols="12">
                     <VTextField
                       v-model="localTask.delete_size_range"
-                      label="动态删种阈值（GB）"
+                      label="动态删种阈值（GiB）"
                       placeholder="如 350-500"
                     />
                   </VCol>
                 </VRow>
               </section>
               <section class="editor-section">
-                <VAlert v-if="globalDynamicDelete" type="info" variant="tonal" class="mb-4">下方字段留空继承全局，填写则覆盖，参与托管后按全局容量清理。</VAlert>
+                <div v-if="globalDynamicDelete" class="text-body-2 text-medium-emphasis">以下条件留空继承全局，填写后仅覆盖当前任务。</div>
 
                 <VTextField
                   v-model.number="localTask.min_seed_hours"
                   type="number"
-                  min="0.01"
+                  min="0"
+                  :rules="[v => v == null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0) || '请填写非负的小时数']"
                   clearable
                   label="累计做种目标（小时）"
-                  hint="留空继承全局，与同类条件为或关系。"
+                  hint="留空继承全局。填 0 取消累计要求，排队主种仍受全局排队保留期保护。"
                   persistent-hint
                 />
               </section>
@@ -395,7 +405,7 @@ async function saveTask() {
                 <header class="editor-section__head">
                   <div>
                     <div class="text-subtitle-1 font-weight-medium">触发条件</div>
-                    <div class="text-body-2 text-medium-emphasis">已完成任务的做种时间、未活动和分享率等条件为或，保护标签、容量及共享文件检查为且。下载超时和促销过期仅针对未完成任务，H&R 标签由助手达标后解除。</div>
+                    <div class="text-body-2 text-medium-emphasis">{{ strict ? '回收文件必须达到闲置时长。分享率、上传量等其他条件不能单独触发回收。' : '满足任一条件可以进入初筛。' }}</div>
                   </div>
                 </header>
                 <VRow>
@@ -406,16 +416,16 @@ async function saveTask() {
                     <VTextField v-model.number="localTask.seed_ratio" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="分享率" />
                   </VCol>
                   <VCol cols="12" md="4">
-                    <VTextField v-model.number="localTask.seed_size" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="上传量（GB）" />
+                    <VTextField v-model.number="localTask.seed_size" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="上传量（GiB）" />
                   </VCol>
                   <VCol cols="12" md="4">
                     <VTextField v-model.number="localTask.download_time" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="下载超时（小时）" />
                   </VCol>
                   <VCol cols="12" md="4">
-                    <VTextField v-model.number="localTask.seed_inactivetime" type="number" min="0" clearable hint="与同类条件为或，留空继承全局" persistent-hint label="未活动时间（分钟）" />
+                    <VTextField v-model.number="localTask.seed_inactivetime" type="number" min="0" clearable hint="留空继承全局，回收文件时为最短闲置时间" persistent-hint label="未活动时间（分钟）" />
                   </VCol>
                   <VCol cols="12" md="4">
-                    <VTextField v-model.number="localTask.seed_avgspeed" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="平均上传速度（KB/s）" />
+                    <VTextField v-model.number="localTask.seed_avgspeed" type="number" min="0" clearable hint="留空继承全局，填写后覆盖" persistent-hint label="平均上传速度（KiB/s）" />
                   </VCol>
                   <VCol cols="12" md="8">
                     <TagInput v-model="localTask.delete_except_tags" clearable label="删除排除标签（永久保护）" hint="留空继承全局，回车添加，逗号或换行分隔，命中任一标签即保留" persistent-hint />
@@ -444,6 +454,10 @@ async function saveTask() {
                     <VTextField v-model="localTask.qb_category" label="qBittorrent 分类" />
                   </VCol>
                   <VCol cols="12" md="6">
+                    <VSwitch v-model="localTask.allow_stall_pause" label="允许本站停滞暂停与重试"
+                      :hint="globalSettings.global_stall_reclaim ? '已开启全局停滞回收。本站授权后，重试耗尽且符合保护规则的任务和独占文件会被删除。' : '还需在「全局设置 → 停滞重试」启用相应功能。'"
+                      persistent-hint />
+                    <VBtn variant="text" size="small" color="primary" class="mb-4" @click="emit('open-global', 'stall')">停滞重试设置</VBtn>
                     <VTextField v-model.number="localTask.auto_archive_days" type="number" min="0" label="自动归档天数" />
                   </VCol>
                 </VRow>
@@ -464,8 +478,8 @@ async function saveTask() {
               <div><dt>时段</dt><dd>{{ localTask.active_time_range || '全天' }}</dd></div>
               <div><dt>目标分享率</dt><dd>{{ localTask.site_ratio_control ? localTask.site_ratio_target || '未设置' : '关闭' }}</dd></div>
               <div><dt>促销</dt><dd>{{ localTask.freeleech === '2xfree' ? '2X 免费' : localTask.freeleech === 'free' ? '免费' : '全部' }}</dd></div>
-              <div><dt>保种上限</dt><dd>{{ localTask.disksize ? `${localTask.disksize} GB` : '不限' }}</dd></div>
-              <div><dt>删除</dt><dd>{{ localTask.proxy_delete ? '动态删种' : '按条件删除' }}</dd></div>
+              <div><dt>保种上限</dt><dd>{{ localTask.disksize ? `${localTask.disksize} GiB` : '不限' }}</dd></div>
+              <div><dt>清理方式</dt><dd>{{ cleanupMode }}</dd></div>
             </dl>
           </VSheet>
         </VForm>
@@ -537,14 +551,13 @@ async function saveTask() {
   align-self: flex-start;
 }
 
-.policy-preview__header {
-  padding-block: 8px;
-  margin-block-end: 20px;
+.policy-preview {
+  padding: 12px;
+  border-radius: 8px;
+  background-color: rgba(var(--v-theme-on-surface), .04);
+  overflow-wrap: anywhere;
 }
 
-.policy-preview__fields :deep(.v-field--disabled) {
-  background: rgba(var(--v-theme-on-surface), 0.05);
-}
 
 .brushflow-editor__summary {
   padding: 20px 16px;
@@ -579,7 +592,7 @@ async function saveTask() {
   }
 
   .brushflow-editor__form {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     min-block-size: 0;
   }
 
@@ -600,6 +613,8 @@ async function saveTask() {
 }
 
 @media (max-width: 599px) {
+  .delete-mode-buttons { max-inline-size: 100%; }
+  .delete-mode-buttons :deep(.v-btn) { padding-inline: 10px; }
   .brushflow-editor__toolbar :deep(.v-toolbar-title) {
     font-size: 1rem;
   }

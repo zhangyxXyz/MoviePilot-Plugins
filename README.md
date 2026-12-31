@@ -1,10 +1,17 @@
 # MoviePilot-Plugins
 
-MoviePilot 官方插件仓库，也是默认插件市场的源码与索引仓库：
-<https://github.com/jxxghp/MoviePilot-Plugins>
+本仓库在 [MoviePilot 官方插件仓库](https://github.com/jxxghp/MoviePilot-Plugins) 基础上维护 V3 定制插件。`main` 用于同步上游，`dev` 保存定制代码和 [V3 插件索引](./package.v3.json)。使用定制版时，请检出 `dev`，通过 `PLUGIN_LOCAL_REPO_PATHS` 加载本地仓库。
 
-当前开发目标是 MoviePilot V3。新插件开发者不需要先阅读 V2 文档，也不要在多份
-“适配指南”之间自行拼接流程。
+## [MoviePilot 工作流](./docs/moviepilot-workflow.md)
+
+| 环节 | 插件与职责 |
+| --- | --- |
+| 订阅 | [自动订阅](./plugins.v3/autosubscribe/README.md) 创建订阅，[订阅助手（增强版）](./plugins.v3/subscribeassistantenhanced/README.md) 管理补搜、洗版与跨下载器查重。 |
+| 下载与归档 | [下载保护](./plugins.v3/downloadguard/README.md) 检查写入冲突和版本替换，[自动转移做种](./plugins.v3/torrenttransfer/README.md) 核对选集、校验和上报后交接。 |
+| 刷流与辅种 | [站点刷流](./plugins.v3/brushflow/README.md) 管理下载位与容量，[IYUU 自动辅种](./plugins.v3/iyuuautoseed/README.md) 复用已有文件并跨端查重。 |
+| 考核与清理 | [H&R 助手](./plugins.v3/hitandrun/README.md) 提供分项考核结果，[种子清理](./plugins.v3/torrentcleanup/README.md) 巡检重复任务、失效种子和洗版遗留文件。 |
+
+首次联动请先核对下载器名称、路径映射和保护标签。退出任务与删除文件分开授权，启用自动处理前先检查预览。
 
 ## 从这里开始
 
@@ -80,7 +87,7 @@ V3 新插件使用 `plugins.v3/<plugin_id_lower>/`、`tests/v3/<plugin_id_lower>
 
 ## 第三方插件仓库
 
-第三方仓库建议 fork 本项目并保留相同目录和索引结构。MoviePilot 插件市场只读取
+第三方仓库建议 fork [上游项目](https://github.com/jxxghp/MoviePilot-Plugins) 并保留相同目录和索引结构。MoviePilot 插件市场只读取
 GitHub 仓库的 `main` 分支；仓库地址通过 `PLUGIN_MARKET` 配置，多个地址用逗号
 分隔。
 

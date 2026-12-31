@@ -4,7 +4,7 @@ from unittest.mock import Mock
 from app.plugins import brushflow
 from app.plugins.brushflow import BrushFlow
 
-from .test_tags import TORRENT_BYTES, _make_plugin, _make_task
+from .test_tags import TORRENT_BYTES, TORRENT_HASH, _make_plugin, _make_task
 
 
 GIB = 1024**3
@@ -30,7 +30,8 @@ def test_invalid_direct_response_is_never_sent_to_downloader(monkeypatch):
 def test_invalid_indirect_response_backs_off_then_retries(monkeypatch):
     plugin = _make_plugin(_make_task({"dedupe_hash": False, "tag": "test"}))
     downloader = Mock()
-    downloader.get_torrent_id_by_tag.return_value = "test-hash"
+    downloader.add_torrent.return_value = (True, [])
+    downloader.get_torrent_id_by_tag.return_value = TORRENT_HASH
     service = SimpleNamespace(instance=downloader)
     monkeypatch.setattr(BrushFlow, "service_info", property(lambda self: service))
     monkeypatch.setattr(brushflow, "DownloaderHelper", lambda: Mock())
@@ -57,7 +58,7 @@ def test_invalid_indirect_response_backs_off_then_retries(monkeypatch):
     assert len(failure_key) == 64
     store["download_failures"][failure_key] = 0
     response.content = TORRENT_BYTES
-    assert plugin._BrushFlow__download(torrent) == "test-hash"
+    assert plugin._BrushFlow__download(torrent) == TORRENT_HASH
     assert downloader.add_torrent.call_args.kwargs["content"] == TORRENT_BYTES
 
 
