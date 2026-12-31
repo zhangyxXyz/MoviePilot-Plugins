@@ -1348,6 +1348,7 @@ const _hoisted_27$1 = { class: "flow-pair flow-switches" };
 const _hoisted_28$1 = { class: "flow-pair mt-3" };
 const _hoisted_29$1 = { class: "flow-inline mb-2" };
 const _hoisted_30$1 = { key: 0 };
+const _hoisted_31$1 = { key: 1 };
 
 const {computed: computed$1,nextTick,ref: ref$1,watch: watch$1} = await importShared('vue');
 
@@ -1937,7 +1938,10 @@ return (_ctx, _cache) => {
                       (!canRetry.value)
                         ? (_openBlock$2(), _createElementBlock$2("p", _hoisted_30$1, "请先开启检查、暂停和重试，重试次数至少为 1 次。保存当前设置将关闭停滞回收。"))
                         : _createCommentVNode$2("", true),
-                      _cache[54] || (_cache[54] = _createElementVNode$2("p", null, "独立于容量清理，仅回收插件暂停且重试用尽仍无进度的任务。两轮确认考核放行、无其他引用才会永久删除。手动暂停或仅免费期结束时保留。", -1))
+                      _cache[54] || (_cache[54] = _createElementVNode$2("p", null, "独立于容量清理，仅回收插件暂停且重试用尽仍无进度的任务。两轮确认考核放行、无其他引用才会永久删除。手动暂停或仅免费期结束时保留。", -1)),
+                      (reclaimStalls.value)
+                        ? (_openBlock$2(), _createElementBlock$2("p", _hoisted_31$1, "若在 H&R 助手中启用低下载量回收，助手核实无考核后可放行自己添加的全局 H&R 标签。要停用某站的例外，请在该站的删除排除标签中填入 H&R。"))
+                        : _createCommentVNode$2("", true)
                     ])),
               (showRoots.value)
                 ? (_openBlock$2(), _createElementBlock$2(_Fragment$1, { key: 3 }, [
@@ -2011,7 +2015,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const GlobalDeletePolicy = /*#__PURE__*/_export_sfc(_sfc_main$2, [['__scopeId',"data-v-80704e3a"]]);
+const GlobalDeletePolicy = /*#__PURE__*/_export_sfc(_sfc_main$2, [['__scopeId',"data-v-99442158"]]);
 
 const {toDisplayString:_toDisplayString$1,mergeProps:_mergeProps$1,createElementVNode:_createElementVNode$1,createVNode:_createVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,openBlock:_openBlock$1,createBlock:_createBlock$1,createCommentVNode:_createCommentVNode$1,createElementBlock:_createElementBlock$1} = await importShared('vue');
 

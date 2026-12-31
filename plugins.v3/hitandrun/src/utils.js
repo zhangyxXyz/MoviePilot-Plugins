@@ -43,6 +43,24 @@ export function detailRange(value, min, max) {
     '请填 '+min+' 至 '+max+' 的整数'
 }
 
+export function stallLimit(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 1024 || '请填 0 至 1024 的整数，0 表示关闭'
+}
+
+export function stallSummary(rule, defaults = {}) {
+  const limit = rule.stall_reclaim_mib ?? 0
+  if (stallLimit(limit) !== true) return '未生效，回收上限无效'
+  if (rule.detection === 'detail') return (limit ? `${limit} MiB 暂未生效` : '关闭') + '。详情优先沿用原有考核保护，不适用低下载量回收。'
+  if (!limit) return '关闭'
+  const missing = []
+  if (!['prefer','only'].includes(rule.mode) || !rule.adapter || !rule.account_id) missing.push('在线核验本人记录')
+  if (rule.trigger !== 'completed') missing.push('下载完成时开始考核')
+  if ((rule.allow_pause ?? defaults.allow_pause) !== true) missing.push('允许刷流暂停')
+  if ((rule.apply_tags ?? defaults.apply_tags) !== true) missing.push('共享结论')
+  if (missing.length) return `${limit} MiB 暂未生效，需${missing.join('、')}`
+  return `仅限助手已允许暂停且重试耗尽的任务。下载量和已完成量均须 ≤ ${limit} MiB 且低于整种的 1%，无完整分块，查全本人记录后确认无考核。共享文件和手动保护的任务继续保留。`
+}
+
 // 用同一套分类生成站点卡片和对应明细。只统计当前任务，旧记录仍可在全部记录中查找。
 export const siteBuckets = {
   waiting: { title: '待本地达标' },

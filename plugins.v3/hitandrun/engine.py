@@ -139,7 +139,10 @@ def plan(row, task, cfg, record, gateway, caches, now, *, origin=None):
             and not entry.get("identity_error")
             and k not in restrictions
             and inherited.get("binding") == fingerprint(rule, sites.get(sid, {}))
-            and inherited.get("policy") == rule.model_dump()
+            # 旧交接记录不含刷流停滞选项。该选项不参与已完成任务的交接。
+            and isinstance(inherited.get("policy"), dict)
+            and {k: v for k, v in inherited["policy"].items() if k != "stall_reclaim_mib"}
+            == rule.model_dump(exclude={"stall_reclaim_mib"})
             and row["completed"]
         ):
             entry = {"inherited": True}

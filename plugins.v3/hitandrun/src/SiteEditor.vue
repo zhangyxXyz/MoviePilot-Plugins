@@ -1,6 +1,6 @@
 <script setup>
 import {computed} from 'vue'
-import {detailRange} from './utils'
+import {detailRange,stallLimit,stallSummary} from './utils'
 import QueryFields from './QueryFields.vue'
 import TagInput from './TagInput.vue'
 const props=defineProps({modelValue:Object, defaults:Object, sites:Array, fixed:Boolean, modes:Array, detection:Array, basis:Array, tested:Boolean, detailAdapters:Array})
@@ -68,4 +68,8 @@ function validMode(value) {
 <VSwitch class="wide" v-model="draft.require_complete" label="本地达标要求下载完成" color="primary" inset hint="未完成的任务始终不能转移。站点的明确限制优先于本地估算" persistent-hint/>
 <h4 class="wide">查询限频与权限</h4>
 <QueryFields v-model:draft="draft" :defaults="defaults"/>
+<VTextField v-if="!isDetail" class="wide" v-model.number="draft.stall_reclaim_mib" label="刷流停滞回收上限（MiB）"
+  type="number" min="0" max="1024" step="1" :rules="[()=>stallLimit(draft.stall_reclaim_mib)]"
+  hint="0 关闭。开启后只允许重试耗尽的刷流任务越过全局 H&R 标签保护，站点单独排除的标签和最低保留期仍生效。" persistent-hint/>
+<p v-if="isDetail||draft.stall_reclaim_mib>0" class="wide text-caption">{{isDetail?'刷流停滞回收 · ':''}}{{stallSummary(draft,defaults)}}</p>
 </template>

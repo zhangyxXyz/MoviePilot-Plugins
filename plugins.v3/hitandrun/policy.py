@@ -60,6 +60,7 @@ class SiteRule(QueryOptions):
     site_id: int = Field(gt=0)
     detection: Literal["marked", "all", "none", "detail"] = "marked"
     zero_reseed: bool = Field(default=False, strict=True)
+    stall_reclaim_mib: int = Field(default=0, strict=True, ge=0, le=1024)
     detail_ttl_hours: int = Field(default=168, ge=1, le=720)
     detail_batch: int = Field(default=3, ge=1, le=10)
     tracker_hosts: list[str] = Field(default_factory=list)

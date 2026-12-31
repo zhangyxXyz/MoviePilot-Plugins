@@ -147,13 +147,14 @@
     "name": "站点刷流",
     "description": "多站点刷流任务独立调度、托管、统计与运行诊断。",
     "labels": "刷流,仪表板",
-    "version": "6.12.1",
+    "version": "6.12.2",
     "icon": "brush-flow.png",
     "author": "seiun, jxxghp,InfinityPacer,Seed680",
     "level": 2,
     "release": true,
     "system_version": ">=3.1.2",
     "history": {
+      "v6.12.2": "重试耗尽的低下载量主种可按站点核验。检查完整分块、上传量和全端文件引用，保留最低保留期与两轮确认。",
       "v6.12.1": "容忍 qB 暂停和标签同步延迟，下一轮复核已受理的暂停，避免停下后漏记重试归属。",
       "v6.12.0": "取消 Tracker 额外的完成天数门槛，沿用单人及多人观察记录。按组展示主种和辅种的跳过原因、闲置和保留进度。",
       "v6.11.0": "新增零流量辅种独立观察期。按主种和辅种区分 Tracker 上报异常、连接和观察进度，支持多人长期无传输复核。",
@@ -1076,7 +1077,7 @@
   "HitAndRun": {
     "name": "H&R助手",
     "description": "统一识别 H&R，按站点条件解除保护及指定标签，不删除种子。",
-    "version": "2.8.1",
+    "version": "2.8.2",
     "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png",
     "level": 1,
     "release": true,
@@ -1084,6 +1085,7 @@
     "repo_url": "https://github.com/zhangyxXyz/MoviePilot-Plugins",
     "system_version": ">=3.1.2",
     "history": {
+      "v2.8.2": "支持按站点设置刷流停滞回收上限。只对本人考核查全、从未完成且标签归属明确的刷流主种提供专项结论。",
       "v2.8.1": "交接保留站内编号与自有标签来源。支持按本人考核、下载身份和旧交接记录补核，保护手动标签。",
       "v2.8.0": "整合零下载辅种核验与跨站备注识别的本地版本，沿用现有考核和免考策略。",
       "v2.7.1": "识别 IYUU 跨站辅种保留的原站备注，继续拒绝本站冲突编号和混杂的详情链接。",

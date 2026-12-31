@@ -11,11 +11,35 @@ test('宿主插件响应和校验失败的处理', () => {
   assert.equal(errorText({response:{data:{detail:[{msg:'站点冲突'}]}}}),'站点冲突')
 })
 
-import {hasAccountCheck, detailRange, detailDefaults, markerLabel, personalLabel} from '../../../plugins.v3/hitandrun/src/utils.js'
+import {hasAccountCheck, detailRange, detailDefaults, markerLabel, personalLabel, stallLimit, stallSummary} from '../../../plugins.v3/hitandrun/src/utils.js'
 
 const binding = {site_id:2, adapter:'audiences', account_id:'123'}
 const empty = {...binding, completed_round:1700000000, tested:false, categories:['pending','failed','pardoned','passed']}
 const strategy = {...binding, detection:'detail', mode:'prefer'}
+
+test('停滞回收默认关闭，只接受 0 至 1024 的整数', () => {
+  for (const value of [0,1,1024]) assert.equal(stallLimit(value),true)
+  for (const value of [-1,0.1,1025,NaN,Infinity,null,undefined,true,'','1'])
+    assert.equal(typeof stallLimit(value),'string')
+  assert.equal(stallSummary({}),'关闭')
+  assert.equal(stallSummary({stall_reclaim_mib:0}),'关闭')
+  assert.match(stallSummary({...strategy,stall_reclaim_mib:1025}),/未生效/)
+})
+test('停滞回收按站点覆盖和默认权限展示，详情优先维持原保护', () => {
+  const rule = {...strategy,detection:'all',trigger:'completed',stall_reclaim_mib:1,allow_pause:null}
+  const defaults = {allow_pause:true,apply_tags:true}
+  const active = stallSummary(rule,defaults)
+  assert.match(active,/允许暂停且重试耗尽/)
+  assert.match(active,/≤ 1 MiB.*1%.*无完整分块.*查全本人记录/)
+  assert.match(stallSummary({...rule,detection:'detail'},defaults),/未生效.*详情优先沿用原有考核保护/)
+  assert.match(stallSummary(strategy,defaults),/关闭.*不适用低下载量回收/)
+  assert.match(active,/共享文件和手动保护/)
+  assert.doesNotMatch(stallSummary({...rule,...defaults,detection:'all',mode:'only'}),/未生效|详情有考核标记/)
+  assert.match(stallSummary(rule),/未生效/)
+  for (const change of [{mode:'local'},{adapter:null},{account_id:''},{trigger:'added'},{trigger:'unknown'},
+                        {allow_pause:false},{apply_tags:false}])
+    assert.match(stallSummary({...rule,...change},defaults),/未生效/)
+})
 
 test('同一账号的空表只允许保存详情优先策略，其他策略仍需真实样本', () => {
   assert.equal(hasAccountCheck(strategy, binding, empty), true)

@@ -197,6 +197,7 @@ function save() {
           </div>
           <p v-if="!canRetry">请先开启检查、暂停和重试，重试次数至少为 1 次。保存当前设置将关闭停滞回收。</p>
           <p>独立于容量清理，仅回收插件暂停且重试用尽仍无进度的任务。两轮确认考核放行、无其他引用才会永久删除。手动暂停或仅免费期结束时保留。</p>
+          <p v-if="reclaimStalls">若在 H&amp;R 助手中启用低下载量回收，助手核实无考核后可放行自己添加的全局 H&amp;R 标签。要停用某站的例外，请在该站的删除排除标签中填入 H&amp;R。</p>
         </section>
         <template v-if="showRoots">
           <VDivider class="my-4" />

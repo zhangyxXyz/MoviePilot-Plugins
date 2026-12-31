@@ -230,3 +230,131 @@ def test_stalled_download_held_two_days_before_independent_reviews(flow, trial, 
     assert flow._watch.review and trial.qb.rows
     assert cycle.check(120)["deleted_count"] == 1
     cleanup.purge_files.assert_called_once()
+
+
+@pytest.fixture
+def stalled_hr(flow, trial, cycle, monkeypatch):
+    total = 5951543674
+    trial.rec.update(hit_and_run=True, size=total)
+    trial.row.update(downloaded=142919, completed=98304, total_size=total,
+                     progress=98304/total, amount_left=total-98304, tags=trial.row["tags"]+",H&R")
+    trial.qb.torrents_properties = Mock(return_value={"pieces_num": 710, "pieces_have": 0})
+    trial.qb.torrents_piece_states = Mock(return_value=UserList([1] + [0]*709))
+    cycle.exhaust()
+    receipt = Mock(return_value=dict(can_reclaim_stall=True, owned_tag="H&R", valid_until=NOW+400000))
+
+    def lookup(plugin, method, *args):
+        assert plugin == "HitAndRun"
+        if method == "stall_assessment":
+            return receipt(*args)
+        if method == "protection_tags":
+            return ["H&R", "H&R待核验"]
+        if method == "confirmed_protection_tag":
+            return "H&R"
+        # 即便通用判断给出许可，也不能代替专项放行。
+        assert method == "assessment"
+        return cycle.answer
+    monkeypatch.setattr("app.sdk.plugin.PluginManager", lambda: SimpleNamespace(run_plugin_method=lookup))
+    return receipt
+
+
+def test_low_traffic_still_requires_retention_and_joint_review(flow, trial, cycle, stalled_hr):
+    flow._global_min_retention_hours = 48
+    assert "最低保留期" in cycle.check(300)["stall_alerts"][HASH]
+    stalled_hr.assert_not_called()
+    cycle.check(48*3600)
+    assert flow._watch.review and trial.qb.rows
+    stalled_hr.assert_called_once_with(trial.task.downloader, HASH, trial.row["added_on"],
+                                       trial.task.site_id, trial.rec["page_url"], sorted(cleanup.tags(trial.row)),
+                                       trial.rec["flow_hold"]["time"], 142919, 98304, 5951543674)
+    assert cycle.check(300)["deleted_count"] == 1
+    assert stalled_hr.call_count == 4  # 两轮、退种前、退种后
+    for read in (trial.qb.torrents_properties, trial.qb.torrents_piece_states):
+        assert read.call_count == 3
+        read.assert_called_with(torrent_hash=HASH)
+    cleanup.purge_files.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", [
+    None, {}, dict(can_reclaim=True, state="clear", fresh=True, valid_until=NOW+90000),
+    {"owned_tag": "H&R待核验"}, {"can_reclaim_stall": False}, {"valid_until": NOW},
+])
+def test_missing_or_expired_stall_permission_never_falls_back(flow, trial, cycle, stalled_hr, bad):
+    cycle.check(300)
+    if bad and "state" not in bad:
+        stalled_hr.return_value.update(bad)
+    else:
+        stalled_hr.return_value = bad
+    cycle.check(300)
+    assert trial.qb.rows and not flow._watch.review
+    cleanup.purge_files.assert_not_called()
+
+
+@pytest.mark.parametrize("update", [
+    {"uploaded": 1}, {"progress": .01}, {"amount_left": 1}, {"amount_left": 5951543675},
+    {"tags": "刷流,已整理,站点一,刷流异常,H&R待核验"}, {"tags": "刷流,已整理,站点一,刷流异常"},
+    {"tags": "刷流,已整理,站点一,刷流异常,H&R,勿删"}, {"tags": "刷流,站点一,刷流异常,H&R"},
+])
+def test_stall_receipt_does_not_override_manual_tags_or_progress(flow, trial, cycle, stalled_hr, update):
+    trial.row.update(update)
+    cycle.check(300)
+    assert trial.qb.rows and not flow._watch.review
+    cleanup.prove_files.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [[], [0], [0]*709+[2], [0]*709+[True], TimeoutError()])
+def test_piece_state_failure_immediately_before_exit_keeps_task(flow, trial, cycle, stalled_hr, bad):
+    trial.rec["hit_and_run"] = False  # 标签本身也必须走专项分支
+    read = trial.qb.torrents_piece_states
+    read.side_effect = [read.return_value, read.return_value, bad]
+    cycle.check(300)
+    cycle.check(300)
+    assert read.call_count == 3 and trial.qb.rows and not flow._watch.review
+    cleanup.purge_files.assert_not_called()
+
+
+def test_completed_piece_reported_only_by_properties_blocks_removal(flow, trial, cycle, stalled_hr):
+    trial.qb.torrents_properties.return_value["pieces_have"] = 1
+    cycle.check(300)
+    assert trial.qb.rows and not flow._watch.review
+
+
+def test_stall_evidence_lost_after_exit_keeps_files(trial, cycle, stalled_hr):
+    stalled_hr.side_effect = [stalled_hr.return_value]*3 + [None]
+    cycle.check(300)
+    cycle.check(300)
+    assert trial.rec["deleted"] and cycle.store["stall_last"]["state"] == "files_held"
+    cleanup.purge_files.assert_not_called()
+
+
+def test_stall_permission_cannot_override_shared_data(flow, trial, cycle, stalled_hr):
+    cycle.check(300)
+    cleanup.prove_files.side_effect = ValueError("shared")
+    cycle.check(300)
+    assert not flow._watch.review and trial.qb.rows
+    cleanup.purge_files.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["global", "site"])
+def test_stall_permission_cannot_override_explicit_hr_tags(flow, trial, cycle, stalled_hr, scope):
+    if scope == "global":
+        flow._global_hr_tags = "H&R"
+    else:
+        trial.task.delete_except_tags = "保留,H&R"
+    cycle.check(300)
+    stalled_hr.assert_not_called()
+    assert not flow._watch.review and trial.qb.rows
+
+
+def test_missing_stall_method_never_falls_back(flow, trial, cycle, stalled_hr):
+    stalled_hr.side_effect = AttributeError("stall_assessment")
+    cycle.check(300)
+    assert not flow._watch.review and trial.qb.rows
+    cleanup.prove_files.assert_not_called()
+
+
+def test_site_inherits_global_protection_on_normal_deletes(flow, monkeypatch):
+    monkeypatch.setattr(brushflow.hr_labels, "protection_tags", lambda: {"H&R", "H&R待核验"})
+    monkeypatch.setattr(flow, "_BrushFlow__get_label", lambda r: [r])
+    flow._global_delete_except_tags = "保留,H&R,其他保护"
+    assert flow._BrushFlow__filter_torrents_by_tag(["保留", "H&R", "其他保护", "正常"], None) == ["正常"]

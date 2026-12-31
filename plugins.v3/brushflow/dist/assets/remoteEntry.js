@@ -2,17 +2,17 @@ const currentImports = {};
       const exportSet = new Set(['Module', '__esModule', 'default', '_export_sfc']);
       let moduleMap = {
 "./Page":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-kxjOR5ci.css"], false, './Page');
-      return __federation_import('./__federation_expose_Page-D9iL49Id.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["BrushFlowWorkbench-DDHRuuJ9.css"], false, './Page');
+      return __federation_import('./__federation_expose_Page-Dmc2STv8.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Config":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-kxjOR5ci.css"], false, './Config');
-      return __federation_import('./__federation_expose_Config-Car44-e1.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["BrushFlowWorkbench-DDHRuuJ9.css"], false, './Config');
+      return __federation_import('./__federation_expose_Config-Db4nRbE_.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Dashboard":()=>{
       dynamicLoadingCss(["__federation_expose_Dashboard-D4o7NCJP.css"], false, './Dashboard');
       return __federation_import('./__federation_expose_Dashboard-DVV2AJTp.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./AppPage":()=>{
-      dynamicLoadingCss(["BrushFlowWorkbench-kxjOR5ci.css"], false, './AppPage');
-      return __federation_import('./__federation_expose_AppPage-BTv-ZELd.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
+      dynamicLoadingCss(["BrushFlowWorkbench-DDHRuuJ9.css"], false, './AppPage');
+      return __federation_import('./__federation_expose_AppPage-Bcgpos5e.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
       const seen = {};
       const dynamicLoadingCss = (cssFilePaths, dontAppendStylesToHead, exposeItemName) => {
         const metaUrl = import.meta.url;

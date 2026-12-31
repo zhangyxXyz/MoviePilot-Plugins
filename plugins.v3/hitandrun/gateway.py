@@ -65,7 +65,8 @@ class Gateway:
     def _comment_id(self, rule, comment):
         """种子备注是外部输入，只保留受信站点详情链接的数字 ID。"""
         if (not rule or not isinstance(comment, str)
-                or rule.detection != "detail" and not getattr(rule, "zero_reseed", False)):
+                or (rule.detection != "detail" and not getattr(rule, "zero_reseed", False)
+                    and not getattr(rule, "stall_reclaim_mib", 0))):
             return None
         site = self.sites.get(rule.site_id) or {}
         if not site.get("is_active", True) or not online.trusted_host(site.get("url"), rule.adapter):
@@ -254,6 +255,15 @@ class Gateway:
             done = item.get("completion_on" if qb else "doneDate")
             rule = self.policies.get(next(iter(ids))) if complete and len(ids) == 1 else None
             comment = item.get("comment")
+            comment_checked = True
+            if (qb and getattr(rule, "stall_reclaim_mib", 0) and not comment
+                    and item.get("state") in ("pausedDL", "stoppedDL")
+                    and {"刷流", "刷流异常"} <= set(tags(item.get("tags")))):
+                # 部分 qB 版本仅在单任务属性中提供备注，详情编号冲突时不得发放停滞许可。
+                try:
+                    comment = client.torrents_properties(torrent_hash=h).get("comment")
+                except Exception:
+                    comment_checked = False
             tid = self._comment_id(rule, comment)
             result.append(
                 dict(
@@ -272,6 +282,11 @@ class Gateway:
                     seed_seconds=finite(item.get("seeding_time" if qb else "secondsSeeding")),
                     ratio=finite(item.get("ratio" if qb else "uploadRatio")),
                     downloaded=finite(item.get("downloaded")) if qb else None,
+                    # 仅供重试耗尽的刷流任务与本次扫描交叉核对。保留原始字节数。
+                    stall_bytes=(item.get("downloaded"), item.get("completed"), item.get("total_size"))
+                    if (qb and comment_checked and item.get("state") in ("stoppedDL", "pausedDL")
+                        and item.get("uploaded") == item.get("seeding_time") == 0
+                        and (tid or not isinstance(comment, str) or "details.php" not in comment)) else None,
                     zero_complete=qb and zero_reseed.complete(item)
                     and not self._ambiguous_detail(rule, comment, tid),
                     uploaded=finite(item.get("uploaded" if qb else "uploadedEver")),

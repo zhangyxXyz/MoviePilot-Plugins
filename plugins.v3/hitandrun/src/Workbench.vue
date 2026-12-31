@@ -6,7 +6,7 @@ import SiteEditor from './SiteEditor.vue'
 import StatusCounts from './StatusCounts.vue'
 import SitePanel from './SitePanel.vue'
 import Evidence from './Evidence.vue'
-import {unwrap,errorText,dateTime,detailDefaults,hasAccountCheck,markerLabel,personalLabel,siteBuckets,recordBucket,exemptSites,hasExemption,activeSiteTasks,setExemptSites,updateSiteTasks} from './utils'
+import {unwrap,errorText,dateTime,detailDefaults,stallSummary,hasAccountCheck,markerLabel,personalLabel,siteBuckets,recordBucket,exemptSites,hasExemption,activeSiteTasks,setExemptSites,updateSiteTasks} from './utils'
 const props=defineProps({api:Object,pluginId:{type:String,default:'HitAndRun'}})
 const emit=defineEmits(['action'])
 const data=ref(null),busy=ref(false),error=ref(''),info=ref(''),mode=ref('tasks'),selected=ref(''),tab=ref('policy'),recordTab=ref('runs'),search=ref('')
@@ -125,7 +125,7 @@ function openEditor(kind,value){
   }
   edit.value=clone(value||initial[kind]())
   if(kind==='sites'){
-    edit.value={...detailDefaults,...edit.value}
+    edit.value={...detailDefaults,stall_reclaim_mib:0,...edit.value}
     resetSiteDraft(edit.value.site_id)
   }
   if(kind==='tasks'){
@@ -325,6 +325,7 @@ onMounted(load)
               <dt>{{current.mode==='only'?'本地估算':'未免考时'}}</dt><dd>{{current.require_complete?'下载完成且 ':''}}{{targets(current)}}</dd>
               <dt>额外保护标签</dt><dd>{{current.extra_tags?.join('、')||'无'}}</dd>
               <dt>Tracker 域名</dt><dd>{{current.tracker_hosts.join('、')||'按站点域名匹配'}}</dd>
+              <dt>刷流停滞回收</dt><dd>{{stallSummary(current,data.config.defaults)}}</dd>
             </dl>
             <p class="muted">{{current.mode==='only'?'仅以个人记录判断是否解除保护，本地条件只供参考。':'命中配置免考的单站任务可跳过本地条件。未免考的任务按上述条件判断。'}}</p>
           </section>

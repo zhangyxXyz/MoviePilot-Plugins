@@ -274,7 +274,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.12.1"
+    plugin_version = "6.12.2"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -3190,7 +3190,8 @@ class BrushFlow(_PluginBase):
     def __filter_torrents_by_tag(self, torrents: List[Any], exclude_tag: Optional[str]) -> List[Any]:
         """过滤包含任一删除排除标签的种子"""
         from .hr_labels import protection_tags
-        excluded_tags = protection_tags() | {item.strip() for item in (exclude_tag or '').split(',') if item.strip()}
+        effective = exclude_tag or getattr(self, "_global_delete_except_tags", "")
+        excluded_tags = protection_tags() | {item.strip() for item in re.split(r"[,，\n]", effective or "") if item.strip()}
         return [
             torrent for torrent in torrents
             if not excluded_tags.intersection(self.__get_label(torrent))

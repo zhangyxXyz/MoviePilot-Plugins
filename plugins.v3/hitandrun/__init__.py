@@ -26,7 +26,7 @@ class HitAndRun(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png"
     )
-    plugin_version = "2.8.1"
+    plugin_version = "2.8.2"
     plugin_author = "seiun, InfinityPacer"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "hitandrun_"
@@ -553,6 +553,13 @@ class HitAndRun(_PluginBase):
         from .retirement import assessment
         return assessment(self, _LOCK, downloader, torrent_hash, added_at, site, tid, tags)
 
+    def stall_assessment(self, downloader, torrent_hash, added_at, site_id, page_url, tags,
+                         stopped_at, downloaded, completed, total_size):
+        """仅供刷流重试耗尽后复核。不会解除标签或授予其他清理权限。"""
+        from .stall import assessment
+        return assessment(self, _LOCK, downloader, torrent_hash, added_at, site_id, page_url, tags,
+                          stopped_at, downloaded, completed, total_size)
+
     def assessment(self, downloader, torrent_hash, added_at, site_ids=None):
         """fresh 只表示本次扫描仍有效。各项动作权限须分别核对。"""
         blocked = dict(
@@ -811,6 +818,8 @@ class HitAndRun(_PluginBase):
                     can_transfer=record["can_transfer"],
                     can_pause=record["can_pause"],
                 )
+                if record["can_pause"] and row.get("stall_bytes") and "刷流异常" in record["tags"]:
+                    fresh[key].update(stall_bytes=row["stall_bytes"], stall_at=now, stall_tid=row.get("detail_id"))
                 if record["can_transfer"] and any(d.get("zero_reseed") for d in record["details"]):
                     fresh[key].update(zero_origin=origins[key], zero_done=row["completed_at"],
                                       zero_size=row["total_size"], zero_tags=record["tags"])
