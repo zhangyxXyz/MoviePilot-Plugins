@@ -21,7 +21,7 @@ class AutoSubscribe(_PluginBase):
     plugin_name = '自动订阅'
     plugin_desc = '按多套任务管理热门媒体、豆瓣榜单、演员作品、将映关注和豆瓣想看，统一去重与分类历史。'
     plugin_icon = 'movie.jpg'
-    plugin_version = '1.1.3'
+    plugin_version = '1.1.4'
     plugin_author = 'seiun'
     author_url = 'https://github.com/zhangyxXyz/MoviePilot-Plugins'
     plugin_config_prefix = 'autosubscribe_'
@@ -187,7 +187,8 @@ class AutoSubscribe(_PluginBase):
             stop_event = self._stop
             stopped = lambda: stop_event.is_set() or (not preview and not self._config.get('enabled'))
             try:
-                result = Engine(Gateway(stopped, self.get_data, self.save_data), self.get_data, self.save_data, stopped).run(task, preview)
+                gateway = Gateway(stopped, self.get_data, self.save_data)
+                result = Engine(gateway, self.get_data, self.save_data, stopped).run(task, preview)
                 with _LOCK:
                     if preview:
                         plans = self.get_data('plans') or {}
@@ -195,6 +196,9 @@ class AutoSubscribe(_PluginBase):
                         self.save_data('plans', plans)
                     self._runtime[task_id] = {'status': 'stopped' if stopped() else 'done', 'started_at': started,
                                                'finished_at': time.time(), 'added': result['added'], 'scanned': result['scanned'], 'preview': preview}
+                    if gateway.rank_sources:
+                        self._runtime[task_id]['rank_live'] = gateway.rank_live
+                        self._runtime[task_id]['rank_source'] = ' · '.join(gateway.rank_sources)
             except Exception as err:
                 logger.warning(f'自动订阅任务 {task["name"]} 暂未完成：{type(err).__name__}')
                 self._runtime[task_id] = {'status': 'failed', 'started_at': started, 'finished_at': time.time(),

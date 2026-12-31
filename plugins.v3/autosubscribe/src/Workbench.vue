@@ -60,6 +60,7 @@ watch(()=>editing.value.source,(value)=>{if(!editing.value.id&&value==='wish')Ob
 const taskRuntime=id=>operations.value[id]?.active||operations.value[id]?.scan||{}
 const runLabels={running:'正在扫描',queued:'扫描排队中',failed:'上次扫描失败',done:'上次扫描完成',stopped:'扫描已停止'}
 function taskStatus(id) {
+  if(operations.value[id]?.rankRecovered)return '榜单预览成功'
   const r=taskRuntime(id)
   if(r.preview)return r.status==='queued'?'预览排队中':'正在预览'
   return runLabels[r.status]||'等待扫描'
@@ -108,14 +109,20 @@ onUnmounted(()=>{clearInterval(timer);sizeObserver?.disconnect()})
           <div class="task-info-row"><span class="task-pill task-info-label">下次扫描</span><span class="task-pill time-pill" :class="{'time-pill-empty':!state.next_runs[t.id]}" :title="dateTime(state.next_runs[t.id])">{{state.next_runs[t.id]?dateTime(state.next_runs[t.id]):'未安排'}}</span></div>
           <div class="task-info-row"><span class="task-pill task-info-label">上次扫描</span><span class="task-pill time-pill" :class="{'time-pill-empty':!operations[t.id]?.scan?.finished_at}" :title="dateTime(operations[t.id]?.scan?.finished_at)">{{operations[t.id]?.scan?.finished_at?dateTime(operations[t.id]?.scan?.finished_at):'暂无记录'}}</span></div>
         </div>
-        <div class="card-bottom"><span class="run-status" :class="'run-status--'+(taskRuntime(t.id).status||'idle')" :title="taskRuntime(t.id).error||''"><span class="status-dot" aria-hidden="true"/>{{taskStatus(t.id)}}</span><div><VBtn size="x-small" variant="text" icon="mdi-arrow-up" aria-label="上移任务" :disabled="tasks[0]?.id===t.id||saving" @click.stop="move(t.id,-1)"/><VBtn size="x-small" variant="text" icon="mdi-arrow-down" aria-label="下移任务" :disabled="tasks.at(-1)?.id===t.id||saving" @click.stop="move(t.id,1)"/><VBtn size="x-small" variant="text" icon="mdi-pencil" aria-label="编辑任务" @click.stop="openEditor(t)"/></div></div>
+        <div class="card-bottom"><span class="run-status" :class="'run-status--'+(operations[t.id]?.rankRecovered?'done':taskRuntime(t.id).status||'idle')" :title="operations[t.id]?.rankRecovered?'等待下次正式扫描':taskRuntime(t.id).error||''"><span class="status-dot" aria-hidden="true"/>{{taskStatus(t.id)}}</span><div><VBtn size="x-small" variant="text" icon="mdi-arrow-up" aria-label="上移任务" :disabled="tasks[0]?.id===t.id||saving" @click.stop="move(t.id,-1)"/><VBtn size="x-small" variant="text" icon="mdi-arrow-down" aria-label="下移任务" :disabled="tasks.at(-1)?.id===t.id||saving" @click.stop="move(t.id,1)"/><VBtn size="x-small" variant="text" icon="mdi-pencil" aria-label="编辑任务" @click.stop="openEditor(t)"/></div></div>
       </div>
       </div>
       <div class="task-create"><VBtn block color="primary" variant="tonal" prepend-icon="mdi-plus" @click="openEditor()">新建任务</VBtn></div>
     </aside></div>
     <main ref="contentElement" class="task-content">
       <div class="detail-heading"><div><h3>{{task?.name||'全部订阅历史'}}</h3><p class="muted"><template v-if="task">{{sources[task.source]}} · 下次扫描 {{state.next_runs[selected]?dateTime(state.next_runs[selected]):'未安排'}}</template><template v-else>按来源、类型和处理状态筛选</template></p></div><div v-if="task" class="actions"><VBtn variant="tonal" :disabled="busy||saving" @click="run(true)">预览</VBtn><VBtn color="primary" :disabled="busy||saving||!task.enabled||!state.config.enabled" @click="run(false)">立即运行</VBtn><VBtn icon="mdi-pencil" variant="text" aria-label="编辑当前任务" :disabled="busy" @click="openEditor(task)"/><VBtn icon="mdi-delete-outline" variant="text" aria-label="删除任务" :disabled="busy" @click="deleteOpen=true"/></div></div>
-      <div v-if="task && scan?.status==='failed'" class="run-notice" role="status">
+      <div v-if="task && current.rankRecovered" class="preview-summary" role="status">
+        <VIcon size="17" color="success">mdi-check-circle-outline</VIcon>
+        <strong>已重新读取榜单</strong>
+        <span>{{preview.rank_source}} · 仅预览，等待下次正式扫描</span>
+        <VBtn size="small" variant="text" @click="tab='preview'">查看预览</VBtn>
+      </div>
+      <div v-else-if="task && scan?.status==='failed'" class="run-notice" role="status">
         <div>
           <div class="notice-heading"><VIcon size="17" color="warning">mdi-alert-circle-outline</VIcon><strong>上次扫描失败</strong><span>{{dateTime(scan.finished_at || scan.started_at)}}</span></div>
           <div class="notice-reason">{{scan.error || '请查看运行记录'}}</div>
@@ -143,6 +150,7 @@ onUnmounted(()=>{clearInterval(timer);sizeObserver?.disconnect()})
         <template v-else-if="plan">
           <strong>预计新增 {{plan.would_add ?? '—'}} 部</strong>
           <span>扫描 {{plan.scanned ?? plan.items.length}} 部 · 预览于 {{dateTime(plan.time)}}</span>
+          <span v-if="preview?.rank_source">{{preview.rank_source}}</span>
           <span>只读结果，正式运行时重新检查。</span>
         </template>
         <template v-else-if="preview?.status==='failed'"><strong class="text-warning">预览失败</strong>{{dateTime(preview.finished_at)}} · {{preview.error}}</template>
@@ -155,6 +163,7 @@ onUnmounted(()=>{clearInterval(timer);sizeObserver?.disconnect()})
           <span>{{r.preview?'预览':'订阅扫描'}}</span>
           <span class="muted">{{dateTime(r.started_at)}}</span>
           <strong v-if="!task">{{r.task_name}}</strong>
+          <span v-if="r.rank_source" class="muted">{{r.rank_source}}</span>
           <span>{{r.error || (r.preview ? `检查 ${r.scanned ?? '—'} 部` : `扫描 ${r.scanned ?? '—'} 部，新增 ${r.added ?? '—'} 部`)}}</span>
         </div>
         <p v-if="!runs.length" class="empty">暂无运行记录</p>

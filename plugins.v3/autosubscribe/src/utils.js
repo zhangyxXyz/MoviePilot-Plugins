@@ -27,6 +27,9 @@ export function taskOperations(state, id) {
   if (plan && (!plan.task_id || plan.task_id === id) && !result.active?.preview &&
       (!preview || (preview.status === 'done' && (!preview.started_at || plan.time >= preview.started_at)))) {
     result.plan = plan
+    if (result.scan?.status === 'failed' && preview?.rank_live === true &&
+        preview.started_at > result.scan.finished_at && preview.scanned > 0 && !result.active)
+      result.rankRecovered = true
   }
   return result
 }

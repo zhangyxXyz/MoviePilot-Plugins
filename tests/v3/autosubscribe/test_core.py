@@ -136,6 +136,7 @@ class GatewayTest(unittest.TestCase):
         import time
         from auto_candidate.gateway import Gateway
         g=object.__new__(Gateway)
+        g.stopped=lambda:False
         g.load=lambda key:{'time':time.time(),'xml':'<rss><item><title>缓存电影</title><link>https://movie.douban.com/subject/123/</link><description>评分：8.1</description></item></rss>'}
         g.save=lambda *args: self.fail('fresh cache should not be overwritten')
         g.resolve_douban=lambda item:item
@@ -145,6 +146,7 @@ class GatewayTest(unittest.TestCase):
         import time
         from auto_candidate.gateway import Gateway
         g=object.__new__(Gateway)
+        g.stopped=lambda:False
         g.load=lambda key:{'time':time.time(),'xml':'<rss><item><title>电影</title><link>https://movie.douban.com/subject/123/</link></item></rss>'}
         g.save=lambda *args:None
         def fail(item): raise ValueError('temporary')

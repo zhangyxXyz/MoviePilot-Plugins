@@ -25,14 +25,44 @@ def number(value, default=None):
         return default
 
 
-def parse_rss(xml):
+WEEKLY_ID = 'movie_weekly_best'
+WEEKLY_API = f'https://m.douban.com/rexxar/api/v2/subject_collection/{WEEKLY_ID}/items?start=0&count=10'
+
+
+def parse_weekly(payload):
+    """仅接受电影口碑周榜。保留原顺序，沿用后续豆瓣详情和 TMDB 匹配。"""
+    if not isinstance(payload, dict) or (payload.get('subject_collection') or {}).get('id') != WEEKLY_ID:
+        raise ValueError('榜单不匹配')
+    rows = payload.get('subject_collection_items')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('缺少周榜条目')
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('type') != 'movie':
+            continue
+        subject = str(row.get('id', ''))
+        title = row.get('title')
+        if not re.fullmatch('[1-9][0-9]*', subject) or not isinstance(title, str) or not title.strip():
+            continue
+        rating = row.get('rating')
+        score = number(rating.get('value')) if isinstance(rating, dict) else None
+        items.append({'douban_id': subject, 'title': title.strip(), 'year': None,
+                      'douban_rating': score if score and 0 < score <= 10 else None})
+    return items
+
+
+def parse_rss(xml, weekly=False):
     if '<!DOCTYPE' in xml.upper() or '<!ENTITY' in xml.upper():
         raise ValueError('不支持含外部实体的 RSS')
     root = ElementTree.fromstring(xml)
+    if weekly:
+        collection = re.search(r'/subject_collection/([a-zA-Z0-9_-]+)', root.findtext('channel/link', ''))
+        if collection and collection[1] != WEEKLY_ID:
+            raise ValueError('备用榜单不匹配')
     result = []
     for node in root.findall('.//item'):
         link, title = node.findtext('link', ''), node.findtext('title', '')
-        match = re.search(r'douban\.com/subject/(\d+)', link)
+        match = re.match(r'^https?://(?:[a-z0-9-]+\.)*douban\.com/subject/([1-9][0-9]*)(?:[/?#]|$)', link.strip(), re.I)
         if not match:
             continue
         # 只接受明确标注评分的内容，不将任意数字误认为豆瓣评分。
@@ -77,6 +107,8 @@ def parse_wish(xml, days, now=None):
 class Gateway:
     def __init__(self, stopped=lambda: False, load=lambda key: None, save=lambda key, value: None):
         self.media, self.download, self.subs, self.tmdb = MediaChain(), DownloadChain(), SubscribeChain(), TmdbChain()
+        self.rank_sources = []
+        self.rank_live = False
         self.stopped = stopped
         self.load, self.save = load, save
         self._douban_at = 0
@@ -223,24 +255,85 @@ class Gateway:
                 item.update(season=meta.begin_season, explicit_season=True)
             yield item
 
-    def douban(self, task):
-        urls = list(dict.fromkeys(task['rss_urls'] + ['https://rsshub.rssforever.com/douban/' + RANK_PATHS[r] for r in task['ranks'] if r in RANK_PATHS]))
-        for url in urls:
-            cache_key = 'rss_' + hashlib.sha256(url.encode()).hexdigest()[:16]
-            cached = self.load(cache_key) or {}
-            xml = cached.get('xml') if time.time() - cached.get('time', 0) < 3600 else None
-            if not xml:
-                response = RequestUtils(proxies=settings.PROXY, timeout=30, ua=settings.USER_AGENT).get_res(url)
-                if response is None or response.status_code != 200:
-                    if cached and time.time() - cached.get('time', 0) < 86400:
-                        xml = cached['xml']
-                    else:
-                        raise ValueError('豆瓣 RSS 暂不可用，稍后重试')
+    def _read_rank(self, url, weekly):
+        """同一榜单的多个来源共用一份缓存。只在读到有效榜单时更新抓取时间。"""
+        key = 'rss_' + hashlib.sha256(url.encode()).hexdigest()[:16]
+        cache = self.load(key) or {}
+        cached, age = [], float('inf')
+        try:
+            age = time.time() - float(cache['time'])
+            if 0 <= age < (48 if weekly else 24) * 3600:
+                if weekly and 'weekly' in cache:
+                    cached = parse_weekly(cache['weekly'])
                 else:
-                    xml = response.text
-                    parse_rss(xml)
-                    self.save(cache_key, {'time': time.time(), 'xml': xml})
-            for item in parse_rss(xml):
+                    cached = parse_rss(cache['xml'], weekly=weekly)
+        except (KeyError, TypeError, ValueError, AttributeError, ElementTree.ParseError):
+            pass
+        if cached and age < 3600:
+            return cached, '近期缓存', False
+
+        attempts = [('豆瓣周榜', WEEKLY_API), ('备用 RSS', url)] if weekly else [('豆瓣 RSS', url)]
+        failures = []
+        for label, endpoint in attempts:
+            if self.stopped():
+                return [], '', False
+            native = endpoint == WEEKLY_API and weekly
+            try:
+                client = RequestUtils(ua=settings.USER_AGENT, timeout=8 if weekly else 30,
+                                      proxies=None if native else settings.PROXY,
+                                      referer='https://movie.douban.com/' if native else None,
+                                      verify=True)
+                response = client.get_res(endpoint, allow_redirects=not native, raise_exception=True)
+            except Exception:
+                # 网络异常可能含自定义地址及凭据，不直接放入运行记录。
+                failures.append(f'{label}连接失败')
+                continue
+            if response is None or response.status_code != 200:
+                reason = f'HTTP {response.status_code}' if response is not None else '无响应'
+                failures.append(f'{label} {reason}')
+                continue
+            try:
+                if native:
+                    payload = response.json()
+                    items = parse_weekly(payload)
+                    value = {'weekly': {'subject_collection': {'id': WEEKLY_ID},
+                                        'subject_collection_items': [
+                                            {'type': 'movie', 'title': x['title'], 'id': x['douban_id'],
+                                             'rating': {'value': x['douban_rating']}} for x in items]}}
+                else:
+                    items = parse_rss(response.text, weekly=weekly)
+                    value = {'xml': response.text}
+                if not items:
+                    raise ValueError('榜单为空')
+            except (TypeError, ValueError, AttributeError, ElementTree.ParseError):
+                failures.append(f'{label}内容无效')
+                continue
+            if self.stopped():
+                return [], '', False
+            self.save(key, {'time': time.time(), **value})
+            return items, label, True
+
+        if cached:
+            return cached, f'来源暂不可用，沿用 {int(age / 3600)} 小时前的榜单', False
+        raise ValueError('、'.join(failures) + '，没有可用缓存，稍后重试')
+
+    def douban(self, task):
+        sources = dict.fromkeys(task['rss_urls'])
+        for rank in task['ranks']:
+            if rank in RANK_PATHS:
+                sources['https://rsshub.rssforever.com/douban/' + RANK_PATHS[rank]] = rank
+        self.rank_sources = []
+        self.rank_live = bool(sources)
+        for url, rank in sources.items():
+            if self.stopped():
+                return
+            items, source, live = self._read_rank(url, rank == 'movie-weekly')
+            self.rank_live = self.rank_live and live
+            if source and source not in self.rank_sources:
+                self.rank_sources.append(source)
+            for item in items:
+                if self.stopped():
+                    return
                 try:
                     yield self.resolve_douban(item)
                 except Exception as err:

@@ -36,3 +36,14 @@ test('预览和历史筛选兼容清空值、大小写和类型', () => {
   assert.equal(matchesMedia(row,null,null),true)
   assert.equal(matchesMedia({},'title',''),false)
 })
+
+test('仅在后续预览读到实时榜单时显示恢复，不改写正式扫描',()=>{
+  const scan={task_id:'t',status:'failed',finished_at:10,error:'连接失败'}
+  const preview={task_id:'t',status:'done',started_at:20,finished_at:25,scanned:10,preview:true,rank_live:true}
+  const ops=(change={},time=22)=>taskOperations({runs:[scan,{...preview,...change}],plans:{t:{time}}},'t')
+  assert.equal(ops().rankRecovered,true)
+  assert.equal(ops().scan,scan)
+  for(const patch of [{rank_live:false},{scanned:0},{status:'failed'},{started_at:9}])
+    assert.ok(!ops(patch).rankRecovered)
+  assert.ok(!ops({},2).rankRecovered)
+})
