@@ -167,6 +167,10 @@ def scene(tmp_path, monkeypatch):
     record['files'][0].update(old_stamp=list(identify(old, [root])[:4]), new_stamp=list(identify(new, [root])[:4]))
     data = {'verified_upgrades': {'first': record}}
     rows = [sample(), sample(h='b'*40)]
+    for row in rows:
+        row.idle_peers, row.download_speed = True, 0
+        row.started_at, row.completed_at = 13000, 14000
+        row.trackers[2][0].update(announced=True, timed_out=False)
     actions = []
     refs = set()
     def snapshot(name, hashes):
@@ -247,8 +251,134 @@ def test_recheck_protects_old_data(scene, hold):
         s.record['media_key'] = ''
     s.run(True)
     assert s.old.read_bytes() == b'old'
-    if hold not in {'shared', 'unconfirmed', 'during'}:
+    if hold not in {'unconfirmed', 'during'}:
         assert not s.actions
+
+
+@pytest.mark.parametrize('shared', ['path', 'inode', 'unavailable'])
+def test_archive_waits_for_two_consecutive_clear_reference_checks(scene, shared):
+    s = scene
+    s.run()
+    s.now[0] += 86401
+    s.run(True)
+    if shared == 'path':
+        s.refs.add('path:' + str(s.old))
+    elif shared == 'inode':
+        st = s.old.stat()
+        s.refs.add(f'inode:{st.st_dev}:{st.st_ino}')
+    else:
+        s.gw.references = lambda *_: (set(), False)
+    held = s.run(True)['items'][0]
+    assert held['kind'] == '保留' and not s.actions and s.old.exists()
+    s.gw.references = lambda *_: (set(), True)
+    s.run(True)
+    assert not s.actions and s.old.exists()
+    s.run(True)
+    assert s.actions == [s.record['old_hash']] and not s.old.exists()
+
+
+def test_archive_task_only_keeps_shared_files(scene):
+    s = scene
+    s.cfg.reclaim_files = False
+    s.refs.add('path:' + str(s.old))
+    s.run()
+    s.now[0] += 86401
+    s.run(True)
+    assert not s.actions
+    s.run(True)
+    assert s.actions == [s.record['old_hash']]
+    assert s.old.read_bytes() == b'old' and s.lib.samefile(s.new)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('idle_peers', False), ('upload_speed', 1), ('download_speed', 1),
+    ('upload_speed', None), ('download_speed', None),
+])
+def test_archive_has_to_confirm_idle_old_seed(scene, field, value):
+    s = scene
+    s.run()
+    s.now[0] += 86401
+    s.run()
+    setattr(s.rows[0], field, value)
+    s.run(True)
+    assert not s.actions and s.old.exists() and s.lib.samefile(s.new)
+
+
+@pytest.mark.parametrize('start,done,reported,valid', [
+    (90000, 91000, 92800, True), (90000, 91000, 92799, False),
+    (90000, 0, 99999, True), (0, 91000, 99999, False),
+    (None, 91000, 99999, False), (90000, None, 99999, False),
+    (99000, 91000, 98999, False),
+    (91000, 99000, 98999, False), (90000, 91000, 100001, False),
+])
+def test_archive_requires_recent_announce_after_start_and_completion(scene, start, done, reported, valid):
+    new = scene.rows[1]
+    new.started_at, new.completed_at = start, done
+    new.trackers[2][0]['time'] = reported
+    assert archive.positive(new, scene.now[0]) is valid
+
+
+@pytest.mark.parametrize('failed_at,valid', [(98999, True), (99000, False), (99001, False)])
+def test_archive_uses_last_announce_per_site(scene, failed_at, valid):
+    new = scene.rows[1]
+    new.trackers[2].append(dict(time=failed_at, success=False, announced=True, timed_out=True))
+    assert archive.positive(new, scene.now[0]) is valid
+
+
+def test_archive_loads_session_dates_even_when_duplicate_cleanup_disabled():
+    from app.plugins.torrentcleanup.gateway import Gateway
+    gw = object.__new__(Gateway)
+    gw.review = ReviewSettings(archive_enabled=True, archive_target='TR', downloaders=['TR'], all_sites=True)
+    raw = dict(hashString='a'*40, startDate=13000, doneDate=0)
+
+    def read(arguments, ids):
+        assert ids == [raw['hashString']]
+        return [{k: v for k, v in raw.items() if k in arguments}]
+
+    trc = SimpleNamespace(get_torrents=read)
+    gw.service = lambda name: SimpleNamespace(type='transmission', instance=SimpleNamespace(trc=trc))
+    row, = gw.snapshot('TR', hashes=[raw['hashString']])
+    assert (row.started_at, row.completed_at) == (13000, 0)
+
+
+@pytest.mark.parametrize('delta', [{'announced': False}, {'timed_out': True}, {'success': False}])
+def test_archive_rejects_uncertain_announce(scene, delta):
+    s = scene
+    s.run()
+    s.now[0] += 86401
+    s.run()
+    s.rows[1].trackers[2][0].update(delta)
+    s.run(True)
+    assert not s.actions and s.old.exists()
+
+
+@pytest.mark.parametrize('delta,allow', [
+    ({'state': 'clear'}, True), ({'state': 'released'}, True),
+    ({'state': 'pending'}, False), ({'state': None}, False),
+    ({'fresh': False}, False), ({'can_transfer': False}, False),
+    ({'can_reclaim': False}, False), ({'reclaim_until': 186401}, False),
+])
+def test_archive_rechecks_old_seed_assessment_at_retirement(scene, monkeypatch, delta, allow):
+    import app.sdk.plugin as sdk
+    s = scene
+    s.cfg.use_hr = True
+    verdict = dict(fresh=True, state='clear', can_transfer=True, can_reclaim=True,
+                   valid_until=190000, reclaim_until=190000)
+
+    def call(plugin, method, *args):
+        if method == 'protection_tags':
+            return ['H&R']
+        assert (plugin, method, *args) == ('HitAndRun', 'assessment', 'TR', s.record['old_hash'], 12345, [2])
+        return verdict
+
+    monkeypatch.setattr(sdk, 'PluginManager', lambda: SimpleNamespace(run_plugin_method=call))
+    s.run()
+    s.now[0] += 86401
+    s.run()
+    verdict.update(delta)
+    s.run(True)
+    assert s.actions == ([s.record['old_hash']] if allow else [])
+    assert s.old.exists() is not allow and s.lib.samefile(s.new)
 
 
 def test_failure_restarts_timer(scene):
@@ -271,6 +401,11 @@ def test_old_library_action_is_independent(scene, retire_library, reclaim):
     media.mkdir()
     previous = media / 'old.mp4'
     previous.hardlink_to(s.old)
+    metadata = {media / 'movie.nfo': b'<movie/>', media / 'poster.jpg': b'poster'}
+    for path, content in metadata.items():
+        path.write_bytes(content)
+    s.lib = s.lib.rename(media / 'new.mp4')
+    s.record['files'][0]['library_path'] = str(s.lib)
     s.record['files'][0]['old_library'] = str(previous)
     s.cfg.library_roots = [str(media)]
     s.cfg.retire_library = retire_library
@@ -281,7 +416,8 @@ def test_old_library_action_is_independent(scene, retire_library, reclaim):
     s.run(True)
     assert previous.exists() == (not retire_library)
     assert s.old.exists() == (not (reclaim and retire_library))
-    assert s.lib.read_bytes() == b'updated'
+    assert s.lib.samefile(s.new) and s.lib.read_bytes() == b'updated'
+    assert {path: path.read_bytes() for path in metadata} == metadata
 
 
 def test_new_file_identity_before_first_review(scene):

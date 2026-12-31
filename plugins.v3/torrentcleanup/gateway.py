@@ -345,7 +345,7 @@ class Gateway:
                       "leftUntilDone", "secondsSeeding", "uploadRatio", "downloadDir",
                       "error", "errorString", "trackerStats", "comment", "addedDate", "downloadedEver", "uploadedEver", "rateDownload", "rateUpload",
                       "peersConnected", "peersGettingFromUs", "peersSendingToUs"]
-            if hashes and self.review and self.review.duplicate_downloader and name == self.review.archive_target:
+            if hashes and self.review and name == self.review.archive_target:
                 fields.extend(['startDate', 'doneDate', 'haveValid', 'haveUnchecked'])
             if archive_check:
                 fields.extend(["files", "wanted"])

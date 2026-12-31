@@ -48,15 +48,25 @@ def library_identity(entry, new_file):
 
 
 def positive(row, now):
-    """每个站点都要有本次添加后的近期成功上报。"""
-    if not row.added_at or not row.torrent.site_ids or not row.torrent.sites_complete:
+    """各站点需在本次启动、完成后成功上报。导入已完成文件时 doneDate 可为 0。"""
+    if (not row.added_at or not row.started_at or row.completed_at is None
+            or not row.torrent.site_ids or not row.torrent.sites_complete):
         return False
+    since = max(row.added_at, row.started_at, row.completed_at, now - 7200)
     for sid in row.torrent.site_ids:
-        if not any(s.get('success') is True and s.get('time')
-                   and row.added_at <= s['time'] <= now and now - s['time'] <= 7200
-                   for s in row.trackers.get(sid, [])):
+        reports = [s for s in row.trackers.get(sid, []) if s.get('time')]
+        if not reports:
+            return False
+        latest = max(s['time'] for s in reports)
+        if not since <= latest <= now or any(
+                s.get('announced') is not True or s.get('success') is not True or s.get('timed_out') is not False
+                for s in reports if s['time'] == latest):
             return False
     return True
+
+
+def idle(row):
+    return row.idle_peers and row.download_speed == 0 and row.upload_speed == 0
 
 
 class Archive:
@@ -94,7 +104,7 @@ class Archive:
         require('转移做种' in old.torrent.tags, '没有旧任务归档来源，不能自动退出')
         require(not blocked_tags(new.torrent.tags, self.labels), '新版仍在交接、考核或手工保护中')
         require(positive(new, now), '等待新版在所有站点成功上报')
-        deny = protection(old, self.config.use_hr, self.labels)
+        deny = protection(old, self.config.use_hr, self.labels, require_verified=self.config.use_hr)
         require(not deny, deny)
         prior = self.gateway.inspect(old, blocks=False)
         replacement = self.gateway.inspect(new, blocks=False)
@@ -149,7 +159,7 @@ class Archive:
         record = proof['record']
         require(self.load().get(key) == record, '替换关系已更新或回滚')
         old, fresh = self.inspect(record, time.time())
-        require(fresh == proof and old.upload_speed == 0, '旧任务仍在上传或现场已变化')
+        require(fresh == proof and idle(old), '旧任务有连接、传输或现场已变化')
         require(not self.stopped(), '已停用，保留旧任务')
         self._commit(key, 'requested', '退出请求待核实，禁止自动重试')
         require(not self.stopped(), '已停用，保留旧任务')
@@ -225,20 +235,25 @@ class Archive:
                 if now < due:
                     item.update(kind='宽限期', reason='从入库、选集完整和成功上报均已核实时开始计时')
                     continue
-                if old.upload_speed != 0:
-                    item.update(kind='保留', reason='仍在上传或速度未知，暂缓退出')
+                if not idle(old):
+                    item.update(kind='保留', reason='旧任务有连接、传输或状态未知，暂缓退出')
                     continue
                 hold = self.file_checks(proof, old.torrent.hash)
                 if not hold:
                     item['bytes'] = sum(f['old'][2] for f in proof['files'])
                 actions = [cfg.retire_task, cfg.retire_library, cfg.reclaim_files, cfg.library_roots, cfg.archive_roots]
                 candidate.update(reviewed=True, files_ok=not hold, actions=actions)
+                remove_files = cfg.reclaim_files or (cfg.retire_library and any(f['old_library'] for f in proof['files']))
+                # 联动回收时，引用不明也要保留旧任务。仅退出任务的独立策略不删除文件。
+                if remove_files and hold:
+                    item.update(kind='保留', reason=hold)
+                    continue
                 item.update(kind='可退出旧任务', reason=hold or '未发现其他引用，可单独回收旧文件')
                 # 到期先跑一轮完整预览。新开放的文件权限不能复用未知引用的预览。
                 if (automatic and cfg.archive_enabled and cfg.retire_task and same and
-                        prior.get('reviewed') and prior.get('actions') == actions):
-                    library = cfg.retire_library and any(f['old_library'] for f in proof['files'])
-                    self.execute(key, proof, (cfg.reclaim_files or library) and not hold and prior.get('files_ok'))
+                        prior.get('reviewed') and prior.get('actions') == actions
+                        and (not remove_files or prior.get('files_ok'))):
+                    self.execute(key, proof, remove_files)
                     item.update(kind='操作回执', reason=self.history[key]['reason'])
                     candidates.pop(key, None)
             except Exception as exc:

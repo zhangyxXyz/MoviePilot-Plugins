@@ -34,7 +34,7 @@ class TorrentCleanup(_PluginBase):
     plugin_name = "种子清理"
     plugin_desc = "按下载器和站点管理多套清理策略，支持预览、保种保护与失效复核。"
     plugin_icon = "delete.jpg"
-    plugin_version = "0.13.1"
+    plugin_version = "0.13.2"
     plugin_author = "seiun"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_label = "下载管理,做种"
