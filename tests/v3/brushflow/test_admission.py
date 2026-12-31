@@ -131,6 +131,12 @@ def raw(length):
     return b'd4:infod'+length+b'4:name1:x12:piece lengthi999e6:pieces20:abcdefghijklmnopqrstee'
 
 
+def single_file(size):
+    length = str(size).encode()
+    return (b'd4:infod6:lengthi' + length + b'e4:name1:x12:piece lengthi'
+            + length + b'e6:pieces20:abcdefghijklmnopqrstee')
+
+
 def test_real_size_and_unsupported_candidate():
     assert content_hashes(raw(b'6:lengthi30e'), with_size=True)[1] == 30
     assert content_hashes(raw(b'5:filesld6:lengthi8eed6:lengthi9eee'), with_size=True)[1] == 17
@@ -139,7 +145,8 @@ def test_real_size_and_unsupported_candidate():
             content_hashes(data, with_size=True)
 
 
-@pytest.mark.parametrize('event', ['ok','duplicate','peer_duplicate','peer_offline','expired','invalid','slot','smaller','blocked','hr','busy'])
+@pytest.mark.parametrize('event', ['ok','duplicate','peer_duplicate','peer_offline','expired','invalid','slot','smaller','blocked','hr','busy',
+                                   'min_gap', 'exact_size', 'direct_full', 'site_limit'])
 def test_brush_filters_before_cleanup_and_reloads_retired_ledger(monkeypatch, event):
     from collections import Counter
     from unittest.mock import Mock
@@ -165,6 +172,8 @@ def test_brush_filters_before_cleanup_and_reloads_retired_ledger(monkeypatch, ev
     p._promotion_expiry_at = lambda *args: SimpleNamespace(timestamp=lambda:0 if event=='expired' else 4_000_000_000)
     p._BrushFlow__get_average_bandwidth = lambda sample_count=5: (0,0)
     p._BrushFlow__get_global_downloading_count = lambda: 5 if event=='slot' else 2
+    if event == 'direct_full':
+        p._BrushFlow__get_global_downloading_count = lambda: 4 + p.eventmanager.send_event.call_count
     p._BrushFlow__send_add_message = Mock()
     p._torrent_to_task_record = lambda t,*args: dict(size=t.size)
     p._watch = None
@@ -182,13 +191,30 @@ def test_brush_filters_before_cleanup_and_reloads_retired_ledger(monkeypatch, ev
     monkeypatch.setattr(brushflow.shutil,'disk_usage',lambda root:SimpleNamespace(free=800*GIB))
     monkeypatch.setattr(brushflow,'inventory',lambda *args,**kw: ({'new'} if event=='duplicate' else {'old'},set()))
     s = 70*GIB
-    data = b'd4:infod6:lengthi'+str(s).encode()+b'e4:name1:x12:piece lengthi'+str(s).encode()+b'e6:pieces20:abcdefghijklmnopqrstee'
+    data = single_file(s)
     t = SimpleNamespace(size=s,title='new',page_url='https://pt.test/details.php?id=15',
                         description='',downloadvolumefactor=0,hit_and_run=event=='hr',site_name='a',
                         pubdate='',freedate='ok',enclosure='content')
     chain = Mock()
     chain.browse.return_value=[t]
-    if event=='smaller':
+    if event in ('min_gap', 'exact_size', 'site_limit'):
+        # 新发布的大种缺口 40 GiB，只有 20 GiB 可释放。小种仍要过站点和免费检查。
+        def candidate(title, size, date, **kwargs):
+            return SimpleNamespace(**{**vars(t), 'title': title, 'size': size * GIB,
+                                      'pubdate': date, 'page_url': 'https://pt.test/details.php?id=' + date,
+                                      **kwargs})
+        chain.browse.return_value = [
+            candidate('big', 100, '25'), candidate('hr', 61, '24', hit_and_run=True),
+            candidate('paid', 62, '23', downloadvolumefactor=1), candidate('no_link', 63, '22', enclosure=''),
+            candidate('older', 70, '10'), t,
+        ]
+        t.pubdate = '15'
+        if event == 'exact_size':
+            t.size = 65 * GIB  # 站点估小，按真实 70 GiB 复算缺口
+        if event == 'site_limit':
+            task.disksize = 608
+    if event in ('smaller', 'direct_full'):
+        data = single_file(3 * GIB)  # 列表标称 2，直下实际 3，后续按实际占用选缺口。
         small=copy.copy(t)
         small.size,small.title=2*GIB,'small'
         chain.browse.return_value.append(small)
@@ -196,7 +222,10 @@ def test_brush_filters_before_cleanup_and_reloads_retired_ledger(monkeypatch, ev
     candidates = {'9'*40} if event.startswith('peer_') else {'new'}
     p._BrushFlow__prepare_download = Mock(return_value=(b'bad' if event=='invalid' else data,None,candidates))
     def execute(plugin,request):
+        assert not seen
         seen['scanned']=True
+        if event == 'smaller':
+            assert request.reserved == 543 * GIB and request.shortfall == 13 * GIB
         if event in ('smaller','blocked') or not request.validate():
             return 0
         assert request.shortfall == 10*GIB
@@ -209,13 +238,75 @@ def test_brush_filters_before_cleanup_and_reloads_retired_ledger(monkeypatch, ev
     rows = copy.deepcopy(initial)
     p._BrushFlow__brush_site_torrents(SimpleNamespace(domain='pt.test',name='a'),rows,
                                      copy.deepcopy(initial),set(),report,540*GIB)
-    assert bool(seen) == (event not in ('hr','busy','slot','expired'))
-    assert rows['old']['deleted'] == (event=='ok')
-    assert report['added_count'] == int(event in ('ok','smaller'))
+    reclaimed = event in ('ok', 'min_gap', 'exact_size')
+    assert bool(seen) == (event not in ('hr','busy','slot','expired','direct_full','site_limit'))
+    assert rows['old']['deleted'] == reclaimed
+    assert report['added_count'] == int(reclaimed or event in ('smaller', 'direct_full'))
+    if event in ('smaller', 'direct_full'):
+        assert report['added_titles'] == ['small']
+        assert rows['new']['size'] == 3 * GIB
+        p._BrushFlow__prepare_download.assert_called_once_with(small)
+    if event == 'site_limit':
+        p._BrushFlow__prepare_download.assert_not_called()
     assert svc.instance.add_torrent.call_count == report['added_count']
     if event.startswith('peer_'):
         assert any('TR' in reason for reason in report['reason_counts'])
         assert report['deleted_count'] == 0
-    if event=='ok':
+    if reclaimed:
         assert report['deleted_count']==1
-        assert p._BrushFlow__prepare_download.call_count==1
+        p._BrushFlow__prepare_download.assert_called_once_with(t)
+        assert rows['new']['size'] == 70 * GIB
+
+
+@pytest.mark.parametrize("case", ["global", "site", "size_filter", "fit", "magnet", "v2", "unknown"])
+def test_direct_metadata_rechecked_once_before_add(monkeypatch, case):
+    task = _make_task(dict(disksize=650, tag='刷流任务', proxy_delete=True, except_subscribe=False,
+                           dedupe_hash=False, dedupe_site_id=False))
+    p = _make_plugin(task)
+    p._enabled = p._global_proxy_delete = p._global_on_demand_cleanup = True
+    p._global_cleanup_mode = 'reclaim'
+    p._global_disksize = 600
+    p._global_cleanup_roots = ['/mock']
+    p._global_delete_size_range = '450-550'
+    p._watch = None
+    p.eventmanager = Mock()
+    p._BrushFlow__send_add_message = Mock()
+    p._torrent_to_task_record = lambda t, *_: dict(size=t.size)
+    p._make_room = Mock(side_effect=AssertionError("直下估小不能回收旧任务"))
+    source = Mock()
+    monkeypatch.setattr(brushflow, 'TorrentsChain', lambda: source)
+    service = SimpleNamespace(type='qbittorrent', name='qb', instance=Mock())
+    monkeypatch.setattr(BrushFlow, 'service_info', property(lambda self: service))
+    monkeypatch.setattr(brushflow, 'DownloaderHelper', Mock())
+    monkeypatch.setattr(brushflow, 'inventory', Mock(side_effect=AssertionError("直下不强制判重")))
+    if case == 'site':
+        task.disksize = 542
+    if case == 'size_filter':
+        task.size = '1-2'
+    data = single_file((70 if case == 'global' else 3) * GIB)
+    if case in ('magnet', 'unknown'):
+        data = 'magnet:?xt=urn:btih:' + 'a' * 40
+    if case == 'v2':
+        data = b'd4:infod9:file treed1:xd0:d6:lengthi6eeee12:meta versioni2e4:name1:x12:piece lengthi16384eee'
+    hashes = content_hashes(data)
+    key = next(h for h in hashes if len(h) == 40)
+    service.instance.add_torrent.return_value = True, [key]
+    t = SimpleNamespace(size=0 if case == 'unknown' else 2 * GIB, title='candidate',
+                        page_url='https://pt.test/details.php?id=20', site_name='a', pubdate='',
+                        downloadvolumefactor=0, hit_and_run=False, description='')
+    source.browse.return_value = [t]
+    p._BrushFlow__prepare_download = Mock(return_value=(data, None, hashes))
+    rows = {'old': {'size': 540 * GIB}}
+    report = p._new_run_report('brush')
+    p._BrushFlow__brush_site_torrents(SimpleNamespace(domain='pt.test', name='a'), rows, dict(rows),
+                                     set(), report, 540 * GIB)
+    p._BrushFlow__prepare_download.assert_called_once_with(t)
+    assert rows['old'] == {'size': 540 * GIB}
+    assert report['deleted_count'] == 0
+    if case in ('global', 'site', 'size_filter', 'unknown'):
+        service.instance.add_torrent.assert_not_called()
+        assert report['added_count'] == 0 and len(rows) == 1
+        assert any(reason.startswith('直下体积') for reason in report['reason_counts'])
+    else:
+        assert service.instance.add_torrent.call_count == report['added_count'] == 1
+        assert rows[key]['size'] == (3 if case == 'fit' else 2) * GIB

@@ -80,7 +80,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     # 插件作者
     plugin_author = "seiun, jxxghp, CKun"
     # 作者主页
@@ -210,6 +210,7 @@ class IYUUAutoSeed(_PluginBase):
     _is_recheck_running = False
     # 已自动补发校验的种子hash，避免重复补发
     _auto_rechecked = set()
+    _checking_samples = None
     # 辅种缓存，本轮取种或添加失败的种子，单次任务内不再重复处理，下一轮开始时重清
     _error_caches = {}
     # 辅种缓存，辅种成功的种子，可清除
@@ -332,6 +333,7 @@ class IYUUAutoSeed(_PluginBase):
                 names = [self._auto_downloader] if self._auto_downloader else (self._downloaders or [])
                 self._recheck_torrents = {name: stored[name] for name in names if isinstance(stored.get(name), dict)}
         self._auto_rechecked = set()
+        self._checking_samples = {}
         self._iyuu_aborted = False
         self._abort_reason = None
         self._iyuu_soft_fails = 0
@@ -2131,11 +2133,49 @@ class IYUUAutoSeed(_PluginBase):
         return None
 
     def __save_queue(self):
-        # 仅在入队和出队时写入，空闲轮询不写库。
+        # 只保存入队、出队和补救动作，空闲轮询不写库。
         try:
             self.save_data(key="pending_verification", value=self._recheck_torrents)
+            return True
         except Exception:
             logger.warning("辅种校验队列未能保存，重启后请核对未完成任务")
+            return False
+
+    @staticmethod
+    def __zero_check(row):
+        return (all(type(row.get(k)) in (int, float) and row[k] == 0
+                    for k in ("progress", "completed", "downloaded", "dlspeed", "upspeed"))
+                and row.get("pieces_have", 0) == 0
+                and type(row.get("total_size")) is int and row["total_size"] > 0
+                and row.get("amount_left") == row["total_size"])
+
+    def __recover_check(self, service, h, proof, row):
+        """qB 对卡住的 checkingDL 直接重校验可能无效。先单独停止，下一轮重新核实后补校验。"""
+        stop = proof["check_recovery"] == "watch"
+        expected = "checkingDL" if stop else "stoppedDL"
+        origin = proof.get("origin")
+        if (not isinstance(origin, dict) or origin.get("hash") != h
+                or origin.get("downloader") != service.name or origin.get("added_at") != row.get("added_on")
+                or row.get("state") != expected or not self.__zero_check(row) or self._skipverify):
+            return
+        with self._queue_lock:
+            pending = self._recheck_torrents.get(service.name, {})
+            if pending.get(h) != proof or self._event.is_set():
+                return
+            # 先记账再请求，超时或插件重载都不能重复停止、重复补校验。
+            pending[h] = dict(proof, check_recovery="stopping" if stop else "done", recovery_at=time.time())
+            if not self.__save_queue():
+                pending[h] = proof
+                return
+        if self._event.is_set():
+            return
+        action = service.instance.stop_torrents if stop else service.instance.recheck_torrents
+        try:
+            accepted = action(ids=[h]) is True
+        except Exception:
+            accepted = False
+        if not accepted:
+            logger.warning(f"{service.name} 辅种 {h[:8]} 校验补救请求失败，请手动核对")
 
     def __verified_rows(self, service, ids):
         if service.type == "qbittorrent":
@@ -2159,6 +2199,9 @@ class IYUUAutoSeed(_PluginBase):
         downloader, client = service.name, service.instance
         with self._queue_lock:
             queried = self._recheck_torrents.get(downloader, {}).copy()
+        if self._checking_samples is None:
+            self._checking_samples = {}
+        previous = self._checking_samples.pop(downloader, {})
         if not queried:
             return
         try:
@@ -2174,6 +2217,9 @@ class IYUUAutoSeed(_PluginBase):
         # 一批中只有部分任务被移除时也要退出队列，避免同哈希重加后误启动。
         finished = queried.keys() - current.keys()
         start, recheck = [], []
+        recovery = set()
+        now = time.time()
+        samples = self._checking_samples[downloader] = {}
         verified = set()
         qb = service.type == "qbittorrent"
         for h, row in current.items():
@@ -2195,6 +2241,24 @@ class IYUUAutoSeed(_PluginBase):
                 if qb and proof.get("origin") and complete_zero(row):
                     verified.add(h)
                 finished.add(h)
+            elif (qb and proof.get("check_recovery") in ("stopping", "done")):
+                # 只在停止请求后的短窗口内接续，不能把几小时后的手动暂停认成回执。
+                if (proof["check_recovery"] == "stopping" and not self._skipverify
+                        and type(proof.get("recovery_at")) in (int, float)
+                        and 0 <= now - proof["recovery_at"] <= 10 * 60
+                        and row.get("state") == "stoppedDL" and self.__zero_check(row)):
+                    recheck.append(h)
+                    recovery.add(h)
+            elif (qb and not self._skipverify and proof.get("check_recovery") == "watch"
+                  and row.get("state") == "checkingDL" and self.__zero_check(row)):
+                # 每 3 分钟检查。查询中断、插件重载、身份变化或出现进度后重新计时。
+                old_id, since, last = previous.get(h, (None, now, now))
+                if old_id != identity or not 0 <= now - last <= 6 * 60:
+                    since = now
+                samples[h] = identity, since, now
+                if now - since >= 30 * 60:
+                    recheck.append(h)
+                    recovery.add(h)
             elif (qb and row.get("state") in ("stoppedDL", "pausedDL") and row.get("progress") == 0
                   and (downloader, h) not in self._auto_rechecked):
                 recheck.append(h)
@@ -2221,16 +2285,24 @@ class IYUUAutoSeed(_PluginBase):
                 unchanged = set()
                 for row in fresh:
                     h = normalize(self.__get_hash(row, service.type))
-                    if (self.__identity(row, service) == queried[h]["identity"]
+                    if ((h not in recovery or self.__zero_check(row))
+                            and self.__identity(row, service) == queried[h]["identity"]
                             and all(current[h].get(k) == row.get(k) for k in fields)):
                         unchanged.add(h)
                         if (qb and h in start and queried[h].get("origin")
                                 and complete_zero(current[h]) and complete_zero(row)):
                             verified.add(h)
-                start = [h for h in start if h in unchanged]
-                recheck = [h for h in recheck if h in unchanged]
             except Exception:
+                samples.clear()
                 return
+            for h in recovery - unchanged:
+                samples.pop(h, None)
+            start = [h for h in start if h in unchanged]
+            recheck = [h for h in recheck if h in unchanged]
+        for h in recheck:
+            if h in recovery:
+                self.__recover_check(service, h, queried[h], current[h])
+        recheck = [h for h in recheck if h not in recovery]
         if start and not self._event.is_set() and client.start_torrents(ids=start) is True:
             finished.update(start)
         if recheck and not self._event.is_set() and client.recheck_torrents(ids=recheck) is True:
@@ -3001,6 +3073,7 @@ class IYUUAutoSeed(_PluginBase):
                 if service.type == "qbittorrent" and not self._skipverify:
                     if downloader_obj.recheck_torrents(ids=[download_id]) is True and origin:
                         proof["origin"] = origin.model_dump()
+                        proof["check_recovery"] = "watch"
                 with self._queue_lock:
                     pending = self._recheck_torrents.setdefault(service.name, {})
                     pending[download_id] = proof

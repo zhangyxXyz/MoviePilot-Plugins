@@ -274,7 +274,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.12.2"
+    plugin_version = "6.12.3"
     plugin_author = "seiun, jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/zhangyxXyz/MoviePilot-Plugins"
     plugin_config_prefix = "brushflow_"
@@ -1530,8 +1530,22 @@ class BrushFlow(_PluginBase):
         report["candidate_count"] = len(torrents)
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
+
+        def candidates():
+            # 直下仍按发布时间排序。每次新增都会改变余量，按最新账本决定是否延后。
+            deferred = []
+            for item in torrents:
+                if item.size and self._may_request_space(task, seeding_size, global_seeding_size, item.size):
+                    deferred.append(item)
+                else:
+                    yield item
+            # 同一轮剩余配额相同，体积越小缺口越小。同体积优先新发布。
+            yield from sorted(deferred, key=lambda item: item.size)
+
         attempted_cleanup = False
-        for torrent in torrents:
+        for torrent in candidates():
+            if attempted_cleanup:
+                break
             if not getattr(self, "_enabled", True) or not task.enabled or self._get_task_config(task.id) is not task:
                 report["result"] = "task_disabled"
                 break
@@ -1546,7 +1560,7 @@ class BrushFlow(_PluginBase):
                 global_torrents_size=global_seeding_size,
             )
             needs_space = not passed
-            if needs_space and (attempted_cleanup or not self._may_request_space(
+            if needs_space and (not torrent.size or not self._may_request_space(
                     task, seeding_size, global_seeding_size, torrent.size)):
                 report["reason_counts"][reason] += 1
                 continue
@@ -1575,14 +1589,29 @@ class BrushFlow(_PluginBase):
                         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
                         global_seeding_size = self._calculate_global_seeding_size(task.id, torrent_tasks)
                     if not prepared:
-                        if report.get("deleted_count") or report.get("admission", {}).get("status") in (
-                                "files_held", "changed", "verification_failed"):
-                            break
-                        continue
+                        break
                     if not self.__evaluate_size_condition_for_brush(seeding_size, torrent.size, global_seeding_size)[0]:
                         report["reason_counts"]["回收后配额仍不足"] += 1
                         continue
                     hash_string = self.__download(torrent, prepared=prepared)
+                elif getattr(self, "_global_on_demand_cleanup", False):
+                    content = self.__prepare_download(torrent)
+                    if content:
+                        size = self._direct_size(content[0], torrent.size)
+                        if size is None:
+                            report["reason_counts"]["直下体积未知，暂缓新增"] += 1
+                            continue
+                        if size != torrent.size:
+                            # 站点低估时只跳过超额候选，不据此临时触发回收。
+                            torrent.size = size
+                            passed, reason = self.__evaluate_size_condition_for_brush(
+                                seeding_size, size, global_seeding_size)
+                            if passed:
+                                passed, reason = self.__evaluate_conditions_for_brush(torrent, all_torrent_tasks)
+                            if not passed:
+                                report["reason_counts"][f"直下体积复核未通过，{reason}"] += 1
+                                continue
+                    hash_string = self.__add_download(content, mandatory_check=False)
                 else:
                     hash_string = self.__download(torrent)
             except DuplicateTorrent as err:
@@ -1887,6 +1916,8 @@ class BrushFlow(_PluginBase):
             if exclude_match:
                 return False, "符合排除规则"
         if task.size:
+            if torrent.size is None:
+                return False, "种子体积未知，无法核实大小范围"
             size_range = [float(value) * 1024 ** 3 for value in task.size.split("-")]
             if len(size_range) == 1 and torrent.size < size_range[0]:
                 return False, "种子大小低于下限"
@@ -2886,13 +2917,27 @@ class BrushFlow(_PluginBase):
             return None
         return torrent_content, cookies, candidate_hashes
 
+    @staticmethod
+    def _direct_size(content, estimate):
+        """直下优先使用种子精确体积。磁力或纯 v2 仍可按站点预估值添加。"""
+        if isinstance(content, bytes):
+            try:
+                return content_hashes(content, with_size=True)[1]
+            except IdentityUnavailable:
+                pass
+        if type(estimate) in (int, float) and math.isfinite(estimate) and estimate > 0:
+            return estimate
+        return None
+
     def __download(self, torrent: TorrentInfo, *, prepared=None) -> Optional[str]:
         """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
-        content = prepared or self.__prepare_download(torrent)
+        return self.__add_download(prepared or self.__prepare_download(torrent), mandatory_check=prepared is not None)
+
+    def __add_download(self, content, *, mandatory_check: bool) -> Optional[str]:
         if not content:
             return None
         with adding(content[2]):
-            return self.__submit_download(content, mandatory_check=prepared is not None)
+            return self.__submit_download(content, mandatory_check=mandatory_check)
 
     def __submit_download(self, content, *, mandatory_check: bool) -> Optional[str]:
         """种子内容可用后再锁定同一 Hash，在锁内复核各下载器并提交。"""

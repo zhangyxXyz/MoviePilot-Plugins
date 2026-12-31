@@ -93,6 +93,117 @@ def submit(p, svc, row):
     svc.instance.get_torrents.side_effect = None
 
 
+def checking(**changes):
+    return ready(**dict(dict(state="checkingDL", progress=0, pieces_have=0, completed=0,
+                             amount_left=123, dlspeed=0, upspeed=0), **changes))
+
+
+def watch(local, row=None):
+    p, svc, records = local
+    submit(p, svc, checking())
+    svc.instance.stop_torrents.return_value = True
+    svc.instance.recheck_torrents.reset_mock()
+    svc.instance.get_torrents.return_value = [row or checking()], False
+    p.save_data.reset_mock()
+    return p, svc, records
+
+
+def poll(p, svc, *minutes):
+    for minute in minutes:
+        plugin.time.time = lambda: NOW + minute * 60
+        p.check_recheck_service(svc)
+
+
+def test_stuck_check_stops_once_then_rechecks_after_reload(local):
+    p, svc, records = watch(local)
+    c = svc.instance
+    poll(p, svc, *range(0, 30, 3))
+    p.save_data.assert_not_called()
+    c.stop_torrents.assert_not_called()
+    poll(p, svc, 30)
+    c.stop_torrents.assert_called_once_with(ids=[TARGET])
+    c.recheck_torrents.assert_not_called()
+    p._recheck_torrents = deepcopy(records["pending_verification"])
+    c.get_torrents.return_value = [checking(state="stoppedDL")], False
+    poll(p, svc, 33)
+    c.recheck_torrents.assert_called_once_with(ids=[TARGET])
+    p._recheck_torrents = deepcopy(records["pending_verification"])
+    poll(p, svc, 36)
+    c.get_torrents.return_value = [checking()], False
+    poll(p, svc, *range(39, 76, 3))
+    c.stop_torrents.assert_called_once()
+    c.recheck_torrents.assert_called_once()
+    c.start_torrents.assert_not_called()
+    assert p.save_data.call_count == 2
+    c.get_torrents.return_value = [ready()], False
+    poll(p, svc, 78)
+    c.start_torrents.assert_called_once_with(ids=[TARGET])
+    assert records[ORIGINS][KEY]["zero_verified"]
+
+
+@pytest.mark.parametrize("bad", [
+    dict(progress=0.1), dict(pieces_have=1), dict(completed=1), dict(downloaded=1),
+    dict(upspeed=1), dict(dlspeed=1), dict(dlspeed=None), dict(state="checkingUP"),
+    dict(state="downloading"), dict(tags="已整理"), dict(added_on=NOW+1), dict(save_path="/other"),
+])
+def test_stuck_window_breaks_on_activity_or_identity_change(local, bad):
+    p, svc, _ = watch(local)
+    poll(p, svc, *range(0, 30, 3))
+    svc.instance.get_torrents.return_value = [checking(**bad)], False
+    poll(p, svc, 30)
+    svc.instance.get_torrents.return_value = [checking()], False
+    poll(p, svc, 33)
+    svc.instance.stop_torrents.assert_not_called()
+    svc.instance.recheck_torrents.assert_not_called()
+    svc.instance.start_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["legacy", "skip", "gap", "fresh", "duplicate", "write", "exit", "origin"])
+def test_no_stop_without_continuous_observation_and_confirmation(local, reason, monkeypatch):
+    p, svc, _ = watch(local)
+    if reason == "legacy":
+        p._recheck_torrents["Flow"][TARGET].pop("check_recovery")
+    if reason == "origin":
+        p._recheck_torrents["Flow"][TARGET]["origin"]["hash"] = SOURCE
+    if reason == "skip":
+        p._skipverify = p._auto_start = True
+    poll(p, svc, *range(0, 30 if reason != "gap" else 18, 3))
+    if reason == "fresh":
+        svc.instance.get_torrents.side_effect = [([checking()], False), ([checking(upspeed=1)], False)]
+    if reason == "duplicate":
+        monkeypatch.setattr(plugin, "Inventory", Mock(return_value=SimpleNamespace(held={TARGET})))
+    if reason == "write":
+        p.save_data.side_effect = Exception()
+    if reason == "exit":
+        p._event.set()
+    poll(p, svc, 30)
+    svc.instance.stop_torrents.assert_not_called()
+    svc.instance.recheck_torrents.assert_not_called()
+
+
+def test_delayed_manual_stop_is_not_a_recovery_ack(local):
+    p, svc, _ = watch(local)
+    poll(p, svc, *range(0, 31, 3))
+    svc.instance.get_torrents.return_value = [checking(state="stoppedDL")], False
+    poll(p, svc, 120)
+    svc.instance.recheck_torrents.assert_not_called()
+    svc.instance.start_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [
+    dict(state="checkingDL"), dict(added_on=NOW+1), dict(tags="已整理"),
+    dict(save_path="/other"), dict(progress=.3), dict(downloaded=1),
+])
+def test_recheck_after_stop_requires_same_zero_stopped_task(local, bad):
+    p, svc, _ = watch(local)
+    poll(p, svc, *range(0, 31, 3))
+    svc.instance.get_torrents.return_value = [checking(**dict({"state": "stoppedDL"}, **bad))], False
+    poll(p, svc, 33)
+    svc.instance.stop_torrents.assert_called_once()
+    svc.instance.recheck_torrents.assert_not_called()
+    svc.instance.start_torrents.assert_not_called()
+
+
 @pytest.mark.parametrize("status", ["stoppedUP", "uploading", "stalledUP"])
 def test_add_then_verify_after_queue_reload(local, status):
     p, svc, records = local
